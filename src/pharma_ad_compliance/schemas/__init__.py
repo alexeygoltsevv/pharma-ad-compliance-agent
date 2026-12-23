@@ -7,6 +7,11 @@ from .creative import (
     TextCreative,
     UrlCreative,
 )
+from .events import (
+    PipelineEvent,
+    PipelineStage,
+    ProgressCallback,
+)
 from .violation import (
     REWRITE_SCORE_KEYS,
     CaseRef,
@@ -27,6 +32,9 @@ __all__ = [
     "ImageCreative",
     "ParsedCreative",
     "PdfCreative",
+    "PipelineEvent",
+    "PipelineStage",
+    "ProgressCallback",
     "TextCreative",
     "UrlCreative",
     "ComplianceReport",
