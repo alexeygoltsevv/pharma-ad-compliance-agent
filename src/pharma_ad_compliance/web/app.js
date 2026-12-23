@@ -443,6 +443,7 @@ const state = {
   running: false,
   abortController: null,
   timerId: null,
+  hideProgressTimerId: null,
   runStartedAt: 0,
   stepStates: {},
   checkersDone: 0,
@@ -1178,6 +1179,10 @@ async function executeCheck(descriptor, feedbackList = [], { onFailureRollback =
 
   state.running = true;
   state.abortController = new AbortController();
+  if (state.hideProgressTimerId !== null) {
+    window.clearTimeout(state.hideProgressTimerId);
+    state.hideProgressTimerId = null;
+  }
   updateRunButtonState();
 
   resetProgressStepper(descriptor.includeRewrite);
@@ -1188,6 +1193,7 @@ async function executeCheck(descriptor, feedbackList = [], { onFailureRollback =
 
   let streamError = null;
   let finalResult = null;
+  let succeeded = false;
 
   try {
     const response = await fetch("/api/v1/check/stream", {
@@ -1277,12 +1283,11 @@ async function executeCheck(descriptor, feedbackList = [], { onFailureRollback =
     closeRefineDrawer();
     renderHistory();
     renderActiveEntry();
+    succeeded = true;
     showToast(`Проверка завершена за ${Number(finalResult.elapsed_s || 0).toFixed(1)} с`, "ok");
   } catch (err) {
     if (err?.name === "AbortError") {
       showToast("Проверка отменена.", "warn");
-      dom.progressCard.hidden = true;
-      if (!getActiveEntry()) dom.emptyState.hidden = false;
       if (onFailureRollback) onFailureRollback();
       return;
     }
@@ -1295,11 +1300,17 @@ async function executeCheck(descriptor, feedbackList = [], { onFailureRollback =
     state.running = false;
     state.abortController = null;
     updateRunButtonState();
-    window.setTimeout(() => {
-      if (!state.running && getActiveEntry()) {
-        dom.progressCard.hidden = true;
-      }
-    }, 900);
+    if (succeeded) {
+      state.hideProgressTimerId = window.setTimeout(() => {
+        state.hideProgressTimerId = null;
+        if (!state.running && getActiveEntry()) {
+          dom.progressCard.hidden = true;
+        }
+      }, 900);
+    } else {
+      dom.progressCard.hidden = true;
+      dom.emptyState.hidden = Boolean(getActiveEntry());
+    }
   }
 }
 
