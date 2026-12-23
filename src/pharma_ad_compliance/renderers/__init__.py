@@ -28,20 +28,38 @@ from ._shared import (
     sort_violations_by_priority,
     summary_counts,
 )
+from .export import (
+    AnnotatedSegment,
+    DiffToken,
+    build_annotated_segments,
+    build_word_diff,
+    format_html_report,
+    format_markdown_report,
+    format_plain_text_report,
+    format_telegram_chunks,
+)
 from .legal_view import render_legal_view
 from .marketer_view import render_marketer_view
 
 __all__ = [
+    "AnnotatedSegment",
     "DRUG_CLASS_LABELS",
+    "DiffToken",
     "FRAME_LABELS",
     "RULE_ARTICLE_REFS",
     "RULE_LABELS",
     "SEVERITY_BADGE",
     "SEVERITY_LABELS",
+    "build_annotated_segments",
+    "build_word_diff",
+    "format_html_report",
+    "format_markdown_report",
+    "format_plain_text_report",
     "format_precedent_full",
     "format_precedents_line",
     "format_severity_badge",
     "format_table_rows",
+    "format_telegram_chunks",
     "render_legal_view",
     "render_marketer_view",
     "render_violations_table_html",
