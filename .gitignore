@@ -18,10 +18,8 @@ env/
 # Environment
 .env
 .env.local
+# Keep legacy local secret file ignored (delete manually once migration is verified)
 claude-auth.env
-
-# Streamlit
-.streamlit/secrets.toml
 
 # IDE
 .vscode/

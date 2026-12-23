@@ -1,7 +1,9 @@
 .venv/
 .git/
 .github/
+.agents/
 .claude/
+.superpowers/
 **/__pycache__/
 *.pyc
 .pytest_cache/
@@ -10,6 +12,10 @@
 .env
 .env.local
 claude-auth.env
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
 dist/
 build/
 *.egg-info/
@@ -20,3 +26,4 @@ case_law/approved_reports/
 Dockerfile
 .dockerignore
 docker-compose.yml
+GEMINI.md
