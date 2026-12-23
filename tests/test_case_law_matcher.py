@@ -245,6 +245,41 @@ def test_find_precedents_limit_zero_returns_empty(case_law_root: Path):
     assert find_precedents(v, root=case_law_root, limit=0) == []
 
 
+def test_find_precedents_ranks_lexically_similar_case_above_newer_unrelated_case(
+    tmp_path: Path,
+):
+    """Lexical overlap (with 5-char Russian prefix stemming) beats newer date."""
+    fas = tmp_path / "fas_decisions"
+    _write_fas(
+        fas, "2019-04-02-older-pediatric",
+        date="2019-04-02",
+        party="Материа Медика",
+        rule_ids=["ART24_P3_NO_SIDE_EFFECTS"],
+        short_quote="детский анаферон для малышей — безопасность доказана",
+    )
+    _write_fas(
+        fas, "2024-05-07-newer-joints",
+        date="2024-05-07",
+        party="Нижфарм",
+        rule_ids=["ART24_P3_NO_SIDE_EFFECTS"],
+        short_quote="суставы и хрящи восстанавливаются без боли",
+    )
+    v = Violation(
+        rule_id=RuleId.ART24_P3_NO_SIDE_EFFECTS,
+        severity=Severity.CRITICAL,
+        quote="полностью безопасен",
+        explanation="Гарантия безопасности запрещена.",
+    )
+    refs = find_precedents(
+        v,
+        root=tmp_path,
+        creative_text="Детский сироп для малышей — полностью безопасен при простуде.",
+    )
+    assert len(refs) == 2
+    assert refs[0].case_id == "2019-04-02-older-pediatric"
+    assert refs[1].case_id == "2024-05-07-newer-joints"
+
+
 # ─── enrich_with_precedents ──────────────────────────────────────────────────
 def test_enrich_only_touches_critical_by_default(case_law_root: Path):
     crit = _violation(RuleId.ART24_P3_NO_SIDE_EFFECTS, severity=Severity.CRITICAL)
