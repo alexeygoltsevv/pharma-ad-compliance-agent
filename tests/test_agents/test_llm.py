@@ -77,11 +77,12 @@ def test_build_config_disables_all_tools_and_subagents(monkeypatch):
     assert cfg.models[0].endpoint.options.thinking_level == ThinkingLevel.MINIMAL
 
 
-def test_build_config_vertex_mode_sets_vertex_endpoint_on_all_models(monkeypatch):
+def test_build_config_vertex_standard_mode_is_mutually_exclusive_with_api_key(monkeypatch):
     monkeypatch.setenv("PHARMA_AD_VERTEX", "1")
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "proj-123")
     monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "should-not-mix")
+    monkeypatch.setenv("GOOGLE_API_KEY", "also-should-not-mix")
     monkeypatch.setenv("PHARMA_AD_THINKING", "1")
 
     cfg = _build_agent_config(
@@ -95,13 +96,55 @@ def test_build_config_vertex_mode_sets_vertex_endpoint_on_all_models(monkeypatch
     assert cfg.models is not None
     assert cfg.models[0].name == DEFAULT_MODEL
     assert all(isinstance(m.endpoint, VertexEndpoint) for m in cfg.models)
+    for model_target in cfg.models:
+        endpoint = model_target.endpoint
+        assert isinstance(endpoint, VertexEndpoint)
+        assert endpoint.project == "proj-123"
+        assert endpoint.location == "us-central1"
+        assert endpoint.api_key is None
+        endpoint.validate_endpoint()
     assert cfg.models[0].endpoint is not None
     assert cfg.models[0].endpoint.options is None
+
+
+@pytest.mark.parametrize("env_var", ["GOOGLE_API_KEY", "GEMINI_API_KEY"])
+def test_build_config_vertex_express_mode_uses_api_key_without_project_location(
+    monkeypatch, env_var: str
+):
+    monkeypatch.setenv("PHARMA_AD_VERTEX", "1")
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_LOCATION", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv(env_var, "express-secret-key")
+    monkeypatch.delenv("PHARMA_AD_THINKING", raising=False)
+
+    cfg = _build_agent_config(
+        system_prompt="sys",
+        model="gemini-2.5-flash",
+        response_schema=_SampleOutput,
+    )
+
+    assert cfg.capabilities.enabled_tools == []
+    assert cfg.capabilities.enable_subagents is False
+    assert cfg.models is not None
+    assert cfg.models[0].name == "gemini-2.5-flash"
+    for model_target in cfg.models:
+        endpoint = model_target.endpoint
+        assert isinstance(endpoint, VertexEndpoint)
+        assert endpoint.api_key == "express-secret-key"
+        assert endpoint.project is None
+        assert endpoint.location is None
+        endpoint.validate_endpoint()
+    assert cfg.models[0].endpoint is not None
+    assert cfg.models[0].endpoint.options is not None
+    assert cfg.models[0].endpoint.options.thinking_level == ThinkingLevel.MINIMAL
 
 
 def test_auth_summary_reports_modes_without_leaking_secrets(monkeypatch):
     for var in (
         "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
         "PHARMA_AD_VERTEX",
         "GOOGLE_GENAI_USE_VERTEXAI",
         "GOOGLE_GENAI_USE_ENTERPRISE",
@@ -119,18 +162,51 @@ def test_auth_summary_reports_modes_without_leaking_secrets(monkeypatch):
     assert api_summary["configured"] is True
     assert "super-secret-api-key" not in str(api_summary)
 
+    # Vertex Express Mode via GEMINI_API_KEY (no project/location).
     monkeypatch.setenv("PHARMA_AD_VERTEX", "1")
+    express_gemini = auth_summary()
+    assert express_gemini["mode"] == "vertex"
+    assert express_gemini["configured"] is True
+    assert express_gemini["vertex"] is True
+    assert express_gemini["vertex_mode"] == "express"
+    assert "super-secret-api-key" not in str(express_gemini)
+
+    # Vertex Express Mode via GOOGLE_API_KEY (no project/location).
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GOOGLE_API_KEY", "google-express-secret")
+    express_google = auth_summary()
+    assert express_google["mode"] == "vertex"
+    assert express_google["configured"] is True
+    assert express_google["vertex"] is True
+    assert express_google["vertex_mode"] == "express"
+    assert "google-express-secret" not in str(express_google)
+
+    # Partial Standard Mode takes precedence over API key (mutually exclusive).
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "my-secret-project")
     partial_vertex = auth_summary()
     assert partial_vertex["mode"] == "unconfigured"
     assert partial_vertex["configured"] is False
     assert partial_vertex["vertex"] is True
+    assert "my-secret-project" not in str(partial_vertex)
+    assert "google-express-secret" not in str(partial_vertex)
 
-    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "my-secret-project")
+    # Full Standard Mode (project + location).
     monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
     vertex_summary = auth_summary()
     assert vertex_summary["mode"] == "vertex"
     assert vertex_summary["configured"] is True
+    assert vertex_summary["vertex"] is True
     assert "my-secret-project" not in str(vertex_summary)
+    assert "google-express-secret" not in str(vertex_summary)
+
+    # Vertex with no credentials at all.
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_PROJECT", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_LOCATION", raising=False)
+    empty_vertex = auth_summary()
+    assert empty_vertex["mode"] == "unconfigured"
+    assert empty_vertex["configured"] is False
+    assert empty_vertex["vertex"] is True
 
 
 def test_build_prompt_text_only():

@@ -1,7 +1,10 @@
 """Thin wrapper around `google-antigravity` SDK for structured-output LLM calls.
 
-Supports Gemini Developer API (`GEMINI_API_KEY`, default) and Vertex AI
-(`PHARMA_AD_VERTEX=1` with `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`).
+Supports Gemini Developer API (`GEMINI_API_KEY`, default) and Vertex AI:
+- Standard Mode (ADC): `PHARMA_AD_VERTEX=1` with `GOOGLE_CLOUD_PROJECT` and
+  `GOOGLE_CLOUD_LOCATION`.
+- Express Mode: `PHARMA_AD_VERTEX=1` with `GOOGLE_API_KEY` or `GEMINI_API_KEY`
+  (when `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` are unset).
 Each call runs with `CapabilitiesConfig(enabled_tools=[], enable_subagents=False)`
 so the agent is pure text/image-in, text/JSON-out and cannot invoke tools or
 spawn subagents on untrusted creative content.
@@ -112,11 +115,36 @@ class _NonTransientStopError(RuntimeError):
         self.stop_reason = stop_reason
 
 
+def _vertex_auth() -> tuple[str | None, str | None, str | None]:
+    """Resolve mutually exclusive Vertex auth as `(project, location, api_key)`.
+
+    Standard Mode (`project`/`location`) takes precedence whenever either
+    `GOOGLE_CLOUD_PROJECT` or `GOOGLE_CLOUD_LOCATION` is set; otherwise Express
+    Mode uses `GOOGLE_API_KEY` or `GEMINI_API_KEY`.
+    """
+    project = os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip() or None
+    location = os.environ.get("GOOGLE_CLOUD_LOCATION", "").strip() or None
+    if project or location:
+        return project, location, None
+    api_key = (
+        os.environ.get("GOOGLE_API_KEY", "").strip()
+        or os.environ.get("GEMINI_API_KEY", "").strip()
+        or None
+    )
+    return None, None, api_key
+
+
 def auth_summary() -> dict[str, str | bool]:
     """Return a non-secret summary of LLM authentication configuration."""
     if _use_vertex():
-        project = os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
-        location = os.environ.get("GOOGLE_CLOUD_LOCATION", "").strip()
+        project, location, api_key = _vertex_auth()
+        if api_key is not None:
+            return {
+                "mode": "vertex",
+                "configured": True,
+                "vertex": True,
+                "vertex_mode": "express",
+            }
         configured = bool(project and location)
         return {
             "mode": "vertex" if configured else "unconfigured",
@@ -186,15 +214,15 @@ def _build_agent_config(
         else GeminiModelOptions(thinking_level=ThinkingLevel.MINIMAL)
     )
     if _use_vertex():
-        project = os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip() or None
-        location = os.environ.get("GOOGLE_CLOUD_LOCATION", "").strip() or None
+        project, location, vertex_api_key = _vertex_auth()
         endpoint: GeminiAPIEndpoint | VertexEndpoint = VertexEndpoint(
             project=project,
             location=location,
+            api_key=vertex_api_key,
             options=options,
         )
-        # Pass vertex/project/location at top level too so LocalAgentConfig's
-        # default image model inherits VertexEndpoint instead of GeminiAPIEndpoint.
+        # Pass vertex and auth kwargs at top level too so LocalAgentConfig's
+        # default image model inherits the matching VertexEndpoint mode.
         return LocalAgentConfig(
             system_instructions=system_prompt,
             # SAFETY INVARIANT: never expose built-in tools or subagents to untrusted ad copy.
@@ -210,6 +238,7 @@ def _build_agent_config(
             vertex=True,
             project=project,
             location=location,
+            api_key=vertex_api_key,
         )
 
     api_key = os.environ.get("GEMINI_API_KEY", "").strip() or None
