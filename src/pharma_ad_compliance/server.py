@@ -16,6 +16,7 @@ from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadF
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__
 from .agents import parser_agent
@@ -34,8 +35,12 @@ logger = logging.getLogger(__name__)
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
 _UPLOAD_CHUNK_SIZE = 64 * 1024
+_MULTIPART_OVERHEAD_BYTES = 256 * 1024
 _SSE_HEARTBEAT_SECONDS = 15.0
 _VALID_MODES = frozenset({"text", "url", "image", "pdf", "preset"})
+_PUBLIC_API_PATHS = frozenset({"/api/v1/health"})
+_LIMITED_UPLOAD_PATHS = frozenset({"/api/v1/check", "/api/v1/check/stream"})
+_UNAUTHORIZED_DETAIL = "Требуется корректный Bearer-токен доступа."
 
 CheckMode = Literal["text", "url", "image", "pdf", "preset"]
 ExportFormat = Literal["txt", "md", "html", "json"]
@@ -76,28 +81,195 @@ class _ParsedCheckInput:
     user_feedback: list[str] | None
 
 
+class _RequestBodyTooLargeError(Exception):
+    """Raised by `_ApiGuardMiddleware` when an incoming stream exceeds the body cap."""
+
+
 def _unauthorized() -> HTTPException:
     return HTTPException(
         status_code=401,
-        detail="Требуется корректный Bearer-токен доступа.",
+        detail=_UNAUTHORIZED_DETAIL,
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+
+def _is_authorized(authorization: str | None) -> bool:
+    """Validate Bearer token in constant time whenever PHARMA_AD_API_TOKEN is non-empty."""
+    expected = os.environ.get("PHARMA_AD_API_TOKEN", "").strip()
+    if not expected:
+        return True
+    if not authorization:
+        return False
+    scheme, sep, token = authorization.partition(" ")
+    if sep != " " or scheme.lower() != "bearer" or not token:
+        return False
+    return secrets.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))
 
 
 def _require_bearer_token(
     authorization: str | None = Header(default=None),
 ) -> None:
     """Enforce Bearer auth dynamically whenever PHARMA_AD_API_TOKEN is non-empty."""
-    expected = os.environ.get("PHARMA_AD_API_TOKEN", "").strip()
-    if not expected:
-        return
-    if not authorization:
+    if not _is_authorized(authorization):
         raise _unauthorized()
-    scheme, sep, token = authorization.partition(" ")
-    if sep != " " or scheme.lower() != "bearer" or not token:
-        raise _unauthorized()
-    if not secrets.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
-        raise _unauthorized()
+
+
+def _oversized_detail(max_bytes: int) -> str:
+    return f"Файл слишком большой: превышает лимит {_format_limit(max_bytes)}."
+
+
+def _extract_headers(scope: Scope) -> dict[bytes, list[bytes]]:
+    grouped: dict[bytes, list[bytes]] = {}
+    for key, value in scope.get("headers", ()):
+        grouped.setdefault(key.lower(), []).append(value)
+    return grouped
+
+
+def _is_protected_api_path(normalized_path: str) -> bool:
+    if normalized_path in _PUBLIC_API_PATHS:
+        return False
+    return normalized_path == "/api/v1" or normalized_path.startswith("/api/v1/")
+
+
+async def _send_json_error(
+    send: Send,
+    *,
+    status_code: int,
+    detail: str,
+    extra_headers: list[tuple[bytes, bytes]] | None = None,
+) -> None:
+    body = json.dumps({"detail": detail}, ensure_ascii=False).encode("utf-8")
+    headers: list[tuple[bytes, bytes]] = [
+        (b"content-type", b"application/json; charset=utf-8"),
+        (b"content-length", str(len(body)).encode("ascii")),
+    ]
+    if extra_headers:
+        headers.extend(extra_headers)
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status_code,
+            "headers": headers,
+        }
+    )
+    await send(
+        {
+            "type": "http.response.body",
+            "body": body,
+            "more_body": False,
+        }
+    )
+
+
+class _ApiGuardMiddleware:
+    """Pure-ASGI guard enforcing auth and upload size caps before Starlette parses bodies."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        raw_path = str(scope.get("path", ""))
+        normalized_path = raw_path.rstrip("/") or "/"
+        method = str(scope.get("method", "")).upper()
+
+        headers: dict[bytes, list[bytes]] | None = None
+        if _is_protected_api_path(normalized_path):
+            headers = _extract_headers(scope)
+            auth_values = headers.get(b"authorization", [])
+            auth_header = (
+                auth_values[0].decode("latin-1") if len(auth_values) == 1 else None
+            )
+            if not _is_authorized(auth_header):
+                await _send_json_error(
+                    send,
+                    status_code=401,
+                    detail=_UNAUTHORIZED_DETAIL,
+                    extra_headers=[(b"www-authenticate", b"Bearer")],
+                )
+                return
+
+        if method != "POST" or normalized_path not in _LIMITED_UPLOAD_PATHS:
+            await self.app(scope, receive, send)
+            return
+
+        max_file_bytes = parser_agent.MAX_FILE_BYTES
+        body_cap = max_file_bytes + _MULTIPART_OVERHEAD_BYTES
+        if headers is None:
+            headers = _extract_headers(scope)
+        content_lengths = headers.get(b"content-length", [])
+        if content_lengths:
+            if len(content_lengths) != 1:
+                await _send_json_error(
+                    send,
+                    status_code=400,
+                    detail="Некорректный заголовок Content-Length.",
+                )
+                return
+            try:
+                raw_len = content_lengths[0].decode("ascii").strip()
+            except UnicodeDecodeError:
+                raw_len = ""
+            if not raw_len or not raw_len.isdigit():
+                await _send_json_error(
+                    send,
+                    status_code=400,
+                    detail="Некорректный заголовок Content-Length.",
+                )
+                return
+            if int(raw_len) > body_cap:
+                await _send_json_error(
+                    send,
+                    status_code=413,
+                    detail=_oversized_detail(max_file_bytes),
+                )
+                return
+
+        total_bytes = 0
+        too_large = False
+        response_started = False
+
+        async def bounded_receive() -> Message:
+            nonlocal total_bytes, too_large
+            if too_large:
+                raise _RequestBodyTooLargeError()
+            message = await receive()
+            if message["type"] == "http.request":
+                total_bytes += len(message.get("body", b""))
+                if total_bytes > body_cap:
+                    too_large = True
+                    raise _RequestBodyTooLargeError()
+            return message
+
+        async def tracked_send(message: Message) -> None:
+            nonlocal response_started
+            if too_large and not response_started:
+                return
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, bounded_receive, tracked_send)
+        except _RequestBodyTooLargeError:
+            if not response_started:
+                await _send_json_error(
+                    send,
+                    status_code=413,
+                    detail=_oversized_detail(max_file_bytes),
+                )
+                return
+            raise
+        if too_large and not response_started:
+            await _send_json_error(
+                send,
+                status_code=413,
+                detail=_oversized_detail(max_file_bytes),
+            )
+            return
 
 
 def _format_limit(max_bytes: int) -> str:
@@ -184,7 +356,7 @@ async def _read_upload_bounded(upload: UploadFile) -> bytes:
         if total > max_bytes:
             raise HTTPException(
                 status_code=413,
-                detail=f"Файл слишком большой: превышает лимит {_format_limit(max_bytes)}.",
+                detail=_oversized_detail(max_bytes),
             )
         chunks.append(chunk)
     data = b"".join(chunks)
@@ -378,6 +550,7 @@ def create_app(service: ComplianceService | None = None) -> FastAPI:
         title="Pharma Ad Compliance API",
         version=__version__,
     )
+    application.add_middleware(_ApiGuardMiddleware)
 
     auth_deps = [Depends(_require_bearer_token)]
 

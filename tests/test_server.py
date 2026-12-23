@@ -669,3 +669,163 @@ async def test_sse_stream_cancels_producer_task_on_disconnect() -> None:
     await gen.aclose()
     await asyncio.sleep(0)
     assert stub.cancelled is True
+
+
+async def _call_asgi(
+    app: Any,
+    *,
+    method: str,
+    path: str,
+    headers: list[tuple[bytes, bytes]],
+    chunks: list[bytes],
+) -> tuple[int, dict[bytes, bytes], bytes, int]:
+    """Invoke an ASGI app directly and track how many times `receive` is called."""
+    scope: dict[str, Any] = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": method,
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode("ascii"),
+        "query_string": b"",
+        "headers": headers,
+        "server": ("testserver", 80),
+        "client": ("127.0.0.1", 12345),
+    }
+    receive_calls = 0
+    chunk_iter = iter(chunks)
+
+    async def receive() -> dict[str, Any]:
+        nonlocal receive_calls
+        receive_calls += 1
+        try:
+            body = next(chunk_iter)
+        except StopIteration:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        more = receive_calls < len(chunks)
+        return {"type": "http.request", "body": body, "more_body": more}
+
+    status_code = 0
+    resp_headers: dict[bytes, bytes] = {}
+    body_parts: list[bytes] = []
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal status_code
+        if message["type"] == "http.response.start":
+            status_code = message["status"]
+            for key, value in message.get("headers", []):
+                resp_headers[key.lower()] = value
+        elif message["type"] == "http.response.body":
+            body_parts.append(message.get("body", b""))
+
+    await app(scope, receive, send)
+    return status_code, resp_headers, b"".join(body_parts), receive_calls
+
+
+@pytest.mark.parametrize("path", ["/api/v1/check", "/api/v1/check/stream"])
+async def test_oversized_content_length_rejected_before_reading_body(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    import pharma_ad_compliance.server as server_mod
+
+    monkeypatch.setattr(parser_agent, "MAX_FILE_BYTES", 32)
+    monkeypatch.setattr(server_mod, "_MULTIPART_OVERHEAD_BYTES", 64)
+
+    stub = _StubService()
+    app = server_mod.create_app(service=stub)  # type: ignore[arg-type]
+
+    boundary = "----testboundary"
+    status, _headers, body, receive_calls = await _call_asgi(
+        app,
+        method="POST",
+        path=path,
+        headers=[
+            (b"content-type", f"multipart/form-data; boundary={boundary}".encode("ascii")),
+            (b"content-length", b"97"),  # 32 + 64 + 1
+        ],
+        chunks=[b"should-never-be-read"],
+    )
+
+    assert status == 413
+    assert "лимит" in json.loads(body.decode("utf-8"))["detail"].lower()
+    assert receive_calls == 0
+    assert stub.calls == []
+
+
+@pytest.mark.parametrize("path", ["/api/v1/check", "/api/v1/check/stream"])
+async def test_chunked_upload_aborts_with_413_without_reading_remaining_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    import pharma_ad_compliance.server as server_mod
+
+    monkeypatch.setattr(parser_agent, "MAX_FILE_BYTES", 32)
+    monkeypatch.setattr(server_mod, "_MULTIPART_OVERHEAD_BYTES", 256)
+
+    stub = _StubService()
+    app = server_mod.create_app(service=stub)  # type: ignore[arg-type]
+
+    boundary = "----testboundary"
+    prefix = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="mode"\r\n\r\n'
+        "image\r\n"
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="file"; filename="big.png"\r\n'
+        "Content-Type: image/png\r\n\r\n"
+    ).encode("ascii")
+    assert len(prefix) < 256
+    # First chunk is valid multipart headers below cap (288); second chunk crosses cap; trailing chunks must stay unread.
+    chunks = [
+        prefix,
+        b"A" * 160,
+        b"B" * 160,
+        b"C" * 160,
+    ]
+    status, _headers, body, receive_calls = await _call_asgi(
+        app,
+        method="POST",
+        path=path,
+        headers=[
+            (b"content-type", f"multipart/form-data; boundary={boundary}".encode("ascii")),
+        ],
+        chunks=chunks,
+    )
+
+    assert status == 413
+    assert "лимит" in json.loads(body.decode("utf-8"))["detail"].lower()
+    assert receive_calls == 2
+    assert stub.calls == []
+
+
+@pytest.mark.parametrize("path", ["/api/v1/check", "/api/v1/check/stream"])
+async def test_unauthenticated_check_rejected_before_reading_body(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+) -> None:
+    import pharma_ad_compliance.server as server_mod
+
+    monkeypatch.setenv("PHARMA_AD_API_TOKEN", "secret")
+    stub = _StubService()
+    app = server_mod.create_app(service=stub)  # type: ignore[arg-type]
+
+    boundary = "----testboundary"
+    status, headers, body, receive_calls = await _call_asgi(
+        app,
+        method="POST",
+        path=path,
+        headers=[
+            (b"content-type", f"multipart/form-data; boundary={boundary}".encode("ascii")),
+            (b"content-length", b"1000000"),
+        ],
+        chunks=[b"should-never-be-read"],
+    )
+
+    assert status == 401
+    assert headers[b"www-authenticate"] == b"Bearer"
+    assert "bearer" in json.loads(body.decode("utf-8"))["detail"].lower()
+    assert receive_calls == 0
+    assert stub.calls == []
+
