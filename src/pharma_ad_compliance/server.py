@@ -658,12 +658,12 @@ def create_app(service: ComplianceService | None = None) -> FastAPI:
     web_dir = WEB_DIR
     if web_dir.is_dir():
         assets_dir = web_dir / "assets"
-        if assets_dir.is_dir():
-            application.mount(
-                "/assets",
-                StaticFiles(directory=str(assets_dir)),
-                name="web-assets",
-            )
+        static_dir = assets_dir if assets_dir.is_dir() else web_dir
+        application.mount(
+            "/assets",
+            StaticFiles(directory=str(static_dir)),
+            name="web-assets",
+        )
         index_file = web_dir / "index.html"
         if index_file.is_file():
 

@@ -829,3 +829,37 @@ async def test_unauthenticated_check_rejected_before_reading_body(
     assert receive_calls == 0
     assert stub.calls == []
 
+
+def test_web_ui_index_serves_html_with_expected_controls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PHARMA_AD_API_TOKEN", "secret")
+    client, _stub = _make_client()
+
+    resp = client.get("/")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/html")
+    html = resp.text
+    assert "/assets/styles.css" in html
+    assert "/assets/app.js" in html
+    assert "Юрист" in html
+    assert "Бренд-менеджер" in html
+    assert "fonts.googleapis" not in html
+    assert "cdn." not in html.lower()
+    assert "unpkg.com" not in html.lower()
+
+
+def test_web_ui_assets_serve_matching_mime_types() -> None:
+    client, _stub = _make_client()
+
+    css_resp = client.get("/assets/styles.css")
+    assert css_resp.status_code == 200
+    assert css_resp.headers["content-type"].startswith("text/css")
+    assert "fonts.googleapis" not in css_resp.text
+
+    js_resp = client.get("/assets/app.js")
+    assert js_resp.status_code == 200
+    assert "javascript" in js_resp.headers["content-type"].lower()
+    assert "/api/v1/check/stream" in js_resp.text
+
+
