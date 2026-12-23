@@ -45,7 +45,7 @@ def test_validate_public_url_allows_public(monkeypatch):
 def test_check_file_size_rejects_oversized(tmp_path, monkeypatch):
     import pharma_ad_compliance.agents.parser_agent as parser
 
-    monkeypatch.setattr(parser, "_MAX_FILE_BYTES", 10)
+    monkeypatch.setattr(parser, "MAX_FILE_BYTES", 10)
     big = tmp_path / "big.pdf"
     big.write_bytes(b"x" * 100)
     with pytest.raises(ParserInputError):

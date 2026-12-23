@@ -13,7 +13,7 @@ from string import Template
 
 from ..rag import get_article24_text
 from ..schemas import DrugClass, ParsedCreative, RewriteFrame, Violation
-from ._llm import HAIKU_MODEL, run_text
+from ._llm import FAST_MODEL, run_text
 
 logger = logging.getLogger(__name__)
 
@@ -42,9 +42,8 @@ def _extract_creative(raw: str) -> str:
     )
     return raw.strip()
 
-# Переписывание текста по заданным правкам не требует сложного рассуждения — Haiku справляется
-# и в ~3 раза быстрее Sonnet'а.
-_MODEL = HAIKU_MODEL
+# Переписывание текста по заданным правкам не требует сложного рассуждения — быстрая модель справляется.
+_MODEL = FAST_MODEL
 
 # Match the checker-side caps so the editor can't be flooded with free-text
 # direction blobs that drown out the legal constraints.

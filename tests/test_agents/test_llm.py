@@ -1,43 +1,152 @@
 from __future__ import annotations
 
-import base64
+import asyncio
 import json
 
 import pytest
-from claude_agent_sdk import CLINotFoundError, ProcessError
+from google.antigravity import (
+    GeminiAPIEndpoint,
+    Image,
+    ThinkingLevel,
+    VertexEndpoint,
+    types,
+)
+from google.antigravity.types import (
+    AntigravityCancelledError,
+    AntigravityConnectionError,
+    AntigravityExecutionError,
+    AntigravityValidationError,
+    ToolExecutionError,
+)
+from pydantic import BaseModel
 
 from pharma_ad_compliance.agents._llm import (
+    DEFAULT_MODEL,
+    FAST_MODEL,
     LLMOutputError,
     LLMUnavailableError,
-    _build_user_message,
+    _build_agent_config,
+    _build_prompt,
     _collect_text,
+    _execute_agent,
     _extract_json,
+    _get_semaphore,
     _is_transient_sdk_error,
+    auth_summary,
+    run_json,
 )
 
 
-def test_build_user_message_text_only():
-    msg = _build_user_message("привет", images=[])
-    content = msg["message"]["content"]
-    assert msg["type"] == "user"
-    assert msg["message"]["role"] == "user"
-    assert content == [{"type": "text", "text": "привет"}]
+class _SampleOutput(BaseModel):
+    drug_class: str
+    reasoning: str = ""
 
 
-def test_build_user_message_embeds_image_as_base64_content_block():
-    raw = b"\x89PNG fake bytes"
-    msg = _build_user_message("извлеки текст", images=[("image/png", raw)])
-    content = msg["message"]["content"]
+class _QuotaError(RuntimeError):
+    def __init__(self, msg: str) -> None:
+        super().__init__(msg)
+        self.stop_reason = types.StopReason.QUOTA_EXHAUSTED
 
-    # Text block first, then the image block (order matters for the model).
-    assert content[0] == {"type": "text", "text": "извлеки текст"}
-    image_block = content[1]
-    assert image_block["type"] == "image"
-    assert image_block["source"]["type"] == "base64"
-    assert image_block["source"]["media_type"] == "image/png"
-    # Data is base64 of the raw bytes — NOT a data URL, NOT inlined in the text.
-    assert image_block["source"]["data"] == base64.b64encode(raw).decode("ascii")
-    assert "data:" not in str(content)
+
+def test_default_and_fast_model_constants():
+    assert DEFAULT_MODEL
+    assert FAST_MODEL
+
+
+def test_build_config_disables_all_tools_and_subagents(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.delenv("PHARMA_AD_VERTEX", raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_USE_VERTEXAI", raising=False)
+    monkeypatch.delenv("GOOGLE_GENAI_USE_ENTERPRISE", raising=False)
+    monkeypatch.delenv("PHARMA_AD_THINKING", raising=False)
+
+    cfg = _build_agent_config(
+        system_prompt="sys prompt",
+        model="gemini-2.5-flash",
+        response_schema=_SampleOutput,
+    )
+
+    assert cfg.capabilities.enabled_tools == []
+    assert cfg.capabilities.enable_subagents is False
+    assert cfg.system_instructions == "sys prompt"
+    assert cfg.response_schema is not None
+    assert cfg.models is not None
+    assert cfg.models[0].name == "gemini-2.5-flash"
+    assert isinstance(cfg.models[0].endpoint, GeminiAPIEndpoint)
+    assert cfg.models[0].endpoint.options is not None
+    assert cfg.models[0].endpoint.options.thinking_level == ThinkingLevel.MINIMAL
+
+
+def test_build_config_vertex_mode_sets_vertex_endpoint_on_all_models(monkeypatch):
+    monkeypatch.setenv("PHARMA_AD_VERTEX", "1")
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "proj-123")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("PHARMA_AD_THINKING", "1")
+
+    cfg = _build_agent_config(
+        system_prompt="sys",
+        model=None,
+        response_schema=None,
+    )
+
+    assert cfg.capabilities.enabled_tools == []
+    assert cfg.capabilities.enable_subagents is False
+    assert cfg.models is not None
+    assert cfg.models[0].name == DEFAULT_MODEL
+    assert all(isinstance(m.endpoint, VertexEndpoint) for m in cfg.models)
+    assert cfg.models[0].endpoint is not None
+    assert cfg.models[0].endpoint.options is None
+
+
+def test_auth_summary_reports_modes_without_leaking_secrets(monkeypatch):
+    for var in (
+        "GEMINI_API_KEY",
+        "PHARMA_AD_VERTEX",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_GENAI_USE_ENTERPRISE",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_CLOUD_LOCATION",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    assert auth_summary()["mode"] == "unconfigured"
+    assert auth_summary()["configured"] is False
+
+    monkeypatch.setenv("GEMINI_API_KEY", "super-secret-api-key")
+    api_summary = auth_summary()
+    assert api_summary["mode"] == "api_key"
+    assert api_summary["configured"] is True
+    assert "super-secret-api-key" not in str(api_summary)
+
+    monkeypatch.setenv("PHARMA_AD_VERTEX", "1")
+    partial_vertex = auth_summary()
+    assert partial_vertex["mode"] == "unconfigured"
+    assert partial_vertex["configured"] is False
+    assert partial_vertex["vertex"] is True
+
+    monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "my-secret-project")
+    monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "us-central1")
+    vertex_summary = auth_summary()
+    assert vertex_summary["mode"] == "vertex"
+    assert vertex_summary["configured"] is True
+    assert "my-secret-project" not in str(vertex_summary)
+
+
+def test_build_prompt_text_only():
+    assert _build_prompt("привет", images=None) == "привет"
+    assert _build_prompt("привет", images=[]) == "привет"
+
+
+def test_build_prompt_with_images_creates_sdk_image_parts():
+    raw = b"raw"
+    prompt = _build_prompt("текст", [("image/png", raw)])
+
+    assert isinstance(prompt, list)
+    assert prompt[0] == "текст"
+    assert isinstance(prompt[1], Image)
+    assert prompt[1].data == raw
+    assert prompt[1].mime_type == "image/png"
 
 
 def test_extract_json_plain_object():
@@ -64,14 +173,20 @@ def test_extract_json_top_level_array_of_scalars():
     assert json.loads(_extract_json(raw)) == [1, 2, 3]
 
 
-def test_extract_json_top_level_array_with_bracket_in_string():
-    # The current balanced-bracket scanner is naive about strings; we document the
-    # behavior — it stops at the first `]` regardless of strings. This test
-    # confirms the function does NOT silently return raw, but extracts SOMETHING
-    # that downstream `json.loads` can handle for the simple ascii case.
-    raw = 'prefix [1, 2, 3] suffix'
-    extracted = _extract_json(raw)
-    assert json.loads(extracted) == [1, 2, 3]
+def test_extract_json_handles_brackets_and_escaped_quotes_inside_strings():
+    obj_raw = r'note: {"quote": "a } and [b] and \"c\""} tail'
+    assert json.loads(_extract_json(obj_raw)) == {"quote": 'a } and [b] and "c"'}
+
+    arr_raw = 'prefix ["a ] b", "c"] suffix'
+    assert json.loads(_extract_json(arr_raw)) == ["a ] b", "c"]
+
+    mixed_raw = 'prefix ["a ] b", "c"] {"x": 1}'
+    assert json.loads(_extract_json(mixed_raw)) == ["a ] b", "c"]
+
+
+def test_extract_json_skips_invalid_fence_and_finds_valid_json():
+    raw = '```text\nnot json\n```\n```json\n{"ok": true}\n```'
+    assert json.loads(_extract_json(raw)) == {"ok": True}
 
 
 def test_extract_json_raises_when_no_json_found():
@@ -79,38 +194,74 @@ def test_extract_json_raises_when_no_json_found():
         _extract_json("sorry, no JSON here")
 
 
-def test_is_transient_sdk_error_cli_not_found_is_not_transient():
-    assert _is_transient_sdk_error(CLINotFoundError("missing cli")) is False
+def test_extract_json_raises_when_braces_not_valid_json():
+    with pytest.raises(LLMOutputError):
+        _extract_json("prefix {not json} suffix")
 
 
-def test_is_transient_sdk_error_process_error_is_transient():
-    assert _is_transient_sdk_error(ProcessError("subprocess failed")) is True
+def test_is_transient_sdk_error_non_transient_validation_and_quota():
+    assert _is_transient_sdk_error(AntigravityValidationError("bad config")) is False
+    assert _is_transient_sdk_error(AntigravityCancelledError("cancelled")) is False
+    assert _is_transient_sdk_error(ToolExecutionError("boom", tool_name="run_command")) is False
+    assert _is_transient_sdk_error(_QuotaError("limit hit")) is False
+    assert _is_transient_sdk_error(AntigravityExecutionError("QUOTA_EXHAUSTED")) is False
+
+    assert _is_transient_sdk_error(AntigravityConnectionError("lost connection")) is True
+    assert _is_transient_sdk_error(TimeoutError("timed out")) is True
+    assert _is_transient_sdk_error(AntigravityExecutionError("transient failure")) is True
 
 
-def test_is_transient_sdk_error_string_fallback():
-    # An arbitrary RuntimeError whose str() carries the SDK's "error result:
-    # success" marker should retry — even though the type isn't one of the
-    # known SDK exceptions.
-    class _Weird(RuntimeError):
-        pass
+def test_semaphore_isolated_across_event_loops():
+    async def _acquire_and_return() -> asyncio.Semaphore:
+        sem = _get_semaphore()
+        async with sem:
+            same = _get_semaphore()
+            assert same is sem
+        return sem
 
-    assert _is_transient_sdk_error(_Weird("Claude Code returned an error result: success")) is True
+    sem1 = asyncio.run(_acquire_and_return())
+    sem2 = asyncio.run(_acquire_and_return())
+    assert isinstance(sem1, asyncio.Semaphore)
+    assert isinstance(sem2, asyncio.Semaphore)
+    assert sem1 is not sem2
+
+
+async def test_run_json_uses_native_structured_output_then_falls_back_to_text(monkeypatch):
+    seen: list[tuple[bool, bool]] = []
+    responses: list[tuple[str | dict[str, object], bool]] = [
+        ({"drug_class": "OTC", "reasoning": "structured"}, False),
+        ('Note: {"drug_class": "BAD", "reasoning": "text"} trailing', False),
+    ]
+
+    async def fake_execute_agent(_prompt, config, *, expect_structured: bool):
+        seen.append((expect_structured, config.response_schema is not None))
+        return responses.pop(0)
+
+    monkeypatch.setattr(
+        "pharma_ad_compliance.agents._llm._execute_agent", fake_execute_agent
+    )
+
+    first = await run_json(prompt="hi", system_prompt="sys", schema=_SampleOutput)
+    second = await run_json(prompt="hi", system_prompt="sys", schema=_SampleOutput)
+
+    assert first == _SampleOutput(drug_class="OTC", reasoning="structured")
+    assert second == _SampleOutput(drug_class="BAD", reasoning="text")
+    assert seen == [(True, True), (True, True)]
 
 
 async def test_collect_text_retries_on_transient_then_succeeds(monkeypatch):
-    """First call raises a transient ProcessError; second call returns text."""
+    """First call raises a transient AntigravityConnectionError; second returns text."""
     calls = {"n": 0}
 
-    async def fake_consume_query(*_args, **_kwargs):
+    async def fake_execute_agent(*_args, **_kwargs):
         calls["n"] += 1
         if calls["n"] == 1:
-            raise ProcessError("transient")
-        return ("ok", False, None)
+            raise AntigravityConnectionError("transient")
+        return ("ok", False)
 
     monkeypatch.setattr(
-        "pharma_ad_compliance.agents._llm._consume_query", fake_consume_query
+        "pharma_ad_compliance.agents._llm._execute_agent", fake_execute_agent
     )
-    # Skip the real sleep between retries.
     monkeypatch.setattr(
         "pharma_ad_compliance.agents._llm.asyncio.sleep",
         _async_noop,
@@ -118,19 +269,19 @@ async def test_collect_text_retries_on_transient_then_succeeds(monkeypatch):
 
     out = await _collect_text(prompt="hi", system_prompt="sys")
     assert out == "ok"
-    assert calls["n"] == 2  # one retry → two attempts total
+    assert calls["n"] == 2
 
 
-async def test_collect_text_does_not_retry_cli_not_found(monkeypatch):
-    """CLINotFoundError is not transient → must surface after a single attempt."""
+async def test_collect_text_does_not_retry_validation_error(monkeypatch):
+    """AntigravityValidationError is not transient -> must surface after a single attempt."""
     calls = {"n": 0}
 
-    async def fake_consume_query(*_args, **_kwargs):
+    async def fake_execute_agent(*_args, **_kwargs):
         calls["n"] += 1
-        raise CLINotFoundError("missing cli")
+        raise AntigravityValidationError("missing api key")
 
     monkeypatch.setattr(
-        "pharma_ad_compliance.agents._llm._consume_query", fake_consume_query
+        "pharma_ad_compliance.agents._llm._execute_agent", fake_execute_agent
     )
     monkeypatch.setattr(
         "pharma_ad_compliance.agents._llm.asyncio.sleep",
@@ -139,7 +290,88 @@ async def test_collect_text_does_not_retry_cli_not_found(monkeypatch):
 
     with pytest.raises(LLMUnavailableError):
         await _collect_text(prompt="hi", system_prompt="sys")
-    assert calls["n"] == 1  # no retries on CLINotFoundError
+    assert calls["n"] == 1
+
+
+async def test_collect_text_serializes_dict_payload(monkeypatch):
+    async def fake_execute_agent(*_args, **_kwargs):
+        return ({"drug_class": "OTC", "reasoning": "ok"}, False)
+
+    monkeypatch.setattr(
+        "pharma_ad_compliance.agents._llm._execute_agent", fake_execute_agent
+    )
+
+    out = await _collect_text(
+        prompt="hi", system_prompt="sys", response_schema=_SampleOutput
+    )
+    assert json.loads(out) == {"drug_class": "OTC", "reasoning": "ok"}
+
+
+async def test_execute_agent_structured_fallback_and_quota(monkeypatch):
+    class _FakeResponse:
+        def __init__(
+            self,
+            *,
+            structured: object,
+            text: str,
+            stop_reason: types.StopReason = types.StopReason.UNSPECIFIED,
+        ) -> None:
+            self._structured = structured
+            self._text = text
+            self.stop_reason = stop_reason
+            self.usage_metadata = None
+
+        async def structured_output(self) -> object:
+            return self._structured
+
+        async def text(self) -> str:
+            return self._text
+
+        @property
+        def thoughts(self):
+            async def _gen():
+                if False:
+                    yield ""
+
+            return _gen()
+
+    queued: list[_FakeResponse] = [
+        _FakeResponse(structured={"drug_class": "OTC", "reasoning": "ok"}, text=""),
+        _FakeResponse(structured=None, text='  {"drug_class": "BAD"}  '),
+        _FakeResponse(
+            structured=None,
+            text="",
+            stop_reason=types.StopReason.QUOTA_EXHAUSTED,
+        ),
+    ]
+
+    class _FakeAgent:
+        def __init__(self, _config) -> None:
+            pass
+
+        async def __aenter__(self) -> _FakeAgent:
+            return self
+
+        async def __aexit__(self, *_args) -> None:
+            return None
+
+        async def chat(self, _prompt) -> _FakeResponse:
+            return queued.pop(0)
+
+    monkeypatch.setattr("pharma_ad_compliance.agents._llm.Agent", _FakeAgent)
+    cfg = _build_agent_config(system_prompt="sys", model="gemini-2.5-flash")
+
+    payload1, thinking1 = await _execute_agent("hi", cfg, expect_structured=True)
+    assert payload1 == {"drug_class": "OTC", "reasoning": "ok"}
+    assert thinking1 is False
+
+    payload2, thinking2 = await _execute_agent("hi", cfg, expect_structured=True)
+    assert payload2 == '{"drug_class": "BAD"}'
+    assert thinking2 is False
+
+    with pytest.raises(RuntimeError) as exc_info:
+        await _execute_agent("hi", cfg, expect_structured=False)
+    assert _is_transient_sdk_error(exc_info.value) is False
 
 
 async def _async_noop(*_args, **_kwargs):

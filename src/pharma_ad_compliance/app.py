@@ -90,14 +90,12 @@ def _persist_upload(data: bytes, suffix: str) -> Path:
     Raises ValueError if the upload exceeds the parser's file-size cap — we want
     to fail loudly *before* writing 100 MB to /tmp, not after.
     """
-    # Pragmatic private import — the parser owns this constant and the security
-    # agent may rename it; if so, update both sides in one pass.
-    from pharma_ad_compliance.agents.parser_agent import _MAX_FILE_BYTES
+    from pharma_ad_compliance.agents.parser_agent import MAX_FILE_BYTES
 
-    if len(data) > _MAX_FILE_BYTES:
+    if len(data) > MAX_FILE_BYTES:
         raise ValueError(
             f"upload too large: {len(data)} bytes "
-            f"(cap {_MAX_FILE_BYTES} = {_MAX_FILE_BYTES // (1024 * 1024)} МБ)"
+            f"(cap {MAX_FILE_BYTES} = {MAX_FILE_BYTES // (1024 * 1024)} МБ)"
         )
     digest = hashlib.sha1(data).hexdigest()[:16]
     upload_dir = Path(tempfile.gettempdir()) / "pharma_ad_uploads"

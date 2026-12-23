@@ -1,35 +1,43 @@
-"""Thin wrapper around `claude-agent-sdk` for structured-output LLM calls.
+"""Thin wrapper around `google-antigravity` SDK for structured-output LLM calls.
 
-Auth is delegated to the local `claude` CLI (Claude Code subscription) — no API
-key is required. Each call runs in `permission_mode='bypassPermissions'` with an
-empty `allowed_tools` list, so the agent is pure text-in / text-out and never
-touches the filesystem or the network on its own.
+Supports Gemini Developer API (`GEMINI_API_KEY`, default) and Vertex AI
+(`PHARMA_AD_VERTEX=1` with `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION`).
+Each call runs with `CapabilitiesConfig(enabled_tools=[], enable_subagents=False)`
+so the agent is pure text/image-in, text/JSON-out and cannot invoke tools or
+spawn subagents on untrusted creative content.
 """
 from __future__ import annotations
 
 import asyncio
-import base64
 import json
 import logging
 import os
 import random
 import re
 import time
-from collections.abc import AsyncIterator
 from typing import Any, TypeVar
+from weakref import WeakKeyDictionary
 
-from claude_agent_sdk import (
-    AssistantMessage,
-    ClaudeAgentOptions,
-    CLIConnectionError,
-    CLIJSONDecodeError,
-    CLINotFoundError,
-    ProcessError,
-    ResultMessage,
-    TextBlock,
-    ThinkingBlock,
-    ThinkingConfigDisabled,
-    query,
+from google.antigravity import (
+    Agent,
+    CapabilitiesConfig,
+    GeminiAPIEndpoint,
+    GeminiModelOptions,
+    Image,
+    LocalAgentConfig,
+    ModelTarget,
+    ModelType,
+    ThinkingLevel,
+    VertexEndpoint,
+    types,
+)
+from google.antigravity.types import (
+    AntigravityCancelledError,
+    AntigravityConnectionError,
+    AntigravityExecutionError,
+    AntigravityValidationError,
+    ToolExecutionError,
+    UsageMetadata,
 )
 from pydantic import BaseModel, ValidationError
 
@@ -40,10 +48,9 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 
-DEFAULT_MODEL = os.environ.get("PHARMA_AD_MODEL", "claude-sonnet-4-6")
-# Shared Haiku constant for fast, mechanical tasks (classifier, editor rewrite).
-# ~3x faster than Sonnet with no quality loss on extract/classify/rewrite work.
-HAIKU_MODEL = "claude-haiku-4-5-20251001"
+DEFAULT_MODEL = os.environ.get("PHARMA_AD_MODEL", "gemini-2.5-pro")
+# Shared fast model for mechanical tasks (classifier, editor rewrite, scoring, OCR).
+FAST_MODEL = os.environ.get("PHARMA_AD_FAST_MODEL", "gemini-2.5-flash")
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -53,52 +60,39 @@ def _env_flag(name: str, default: bool) -> bool:
     return raw.strip().lower() not in ("", "0", "false", "no", "off")
 
 
-# Per-call latency logging (model + elapsed + whether the model emitted any
-# thinking blocks). Off by default; enable with PHARMA_AD_TIMING=1 to attribute
-# where pipeline time goes.
+def _use_vertex() -> bool:
+    return (
+        _env_flag("PHARMA_AD_VERTEX", False)
+        or _env_flag("GOOGLE_GENAI_USE_VERTEXAI", False)
+        or _env_flag("GOOGLE_GENAI_USE_ENTERPRISE", False)
+    )
+
+
+def _thinking_enabled() -> bool:
+    return _env_flag("PHARMA_AD_THINKING", False)
+
+
+# Per-call latency logging. Off by default; enable with PHARMA_AD_TIMING=1.
 _TIMING = _env_flag("PHARMA_AD_TIMING", False)
 if _TIMING and not logging.getLogger().handlers:
-    # Opt-in: surface our INFO timing logs (the CLI/Streamlit don't configure logging).
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
-# Cap concurrent CLI subprocesses. 8 simultaneous `claude` subprocesses
-# overwhelmed the local CLI ("error result: success"); the retry layer below
-# plus disabled thinking (lighter calls) keep 6 stable — enough to run all six
-# rule_checkers in a single wave instead of 5+1. Drop back to 5 via the env var
-# if the CLI starts surfacing transient errors.
+# Cap concurrent Antigravity agent sessions (6 fits all rule checkers in one wave).
 _CONCURRENT_LLM_CALLS = int(os.environ.get("PHARMA_AD_MAX_CONCURRENCY", "6"))
-_SEMAPHORE: asyncio.Semaphore | None = None
+_SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
+    WeakKeyDictionary()
+)
 
-# Extended thinking is ON by default through the CLI transport and added ~10s+
-# per call (even Haiku classification) for no quality gain on these mechanical
-# extract/classify/rewrite tasks. Disable it; re-enable with PHARMA_AD_THINKING=1
-# if a regression shows up on `make eval`.
-_THINKING_ENABLED = _env_flag("PHARMA_AD_THINKING", False)
-_THINKING_CONFIG = None if _THINKING_ENABLED else ThinkingConfigDisabled(type="disabled")
-
-# Constrain model output to a JSON schema (CLI `--json-schema`) for `run_json`
-# callers. DEFAULT OFF: the CLI implements `--json-schema` via an extra
-# structured-output turn, which collides with our max_turns=1 single-shot setup
-# ("Reached maximum number of turns (1)"). `_extract_json` + Pydantic validation
-# already give robust parsing, so this stays opt-in (PHARMA_AD_JSON_SCHEMA=1)
-# until the turn handling is reworked.
-_JSON_SCHEMA_ENABLED = _env_flag("PHARMA_AD_JSON_SCHEMA", False)
-
-# How many times to retry an LLM call before giving up. Targets transient
-# "Claude Code returned an error result: success" cases the SDK surfaces when
-# the CLI exits non-zero without a structured error.
 _MAX_RETRIES = 2
 _RETRY_INITIAL_DELAY = 1.5  # seconds; doubles on each retry
 
-# Hard ceiling per LLM call so a hung CLI subprocess can't hold a semaphore slot
-# forever. Counts model time only (the semaphore wait is outside the timeout).
+# Hard ceiling per LLM call (model execution time only; semaphore wait excluded).
 _LLM_TIMEOUT = float(os.environ.get("PHARMA_AD_LLM_TIMEOUT", "120"))
 
-_JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(\{.*?\}|\[.*?\])\s*```", re.DOTALL)
+_JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
+_JSON_START_RE = re.compile(r"[\[{]")
+_JSON_DECODER = json.JSONDecoder()
 
-# Latched after we've logged the "no prompt caching observed" hint at most once
-# per process — without this, every checker call in a clean cache state would
-# spam the same INFO line.
 _PROMPT_CACHE_WARNED = False
 
 
@@ -107,168 +101,227 @@ class LLMOutputError(RuntimeError):
 
 
 class LLMUnavailableError(RuntimeError):
-    """Raised when all retries to the underlying Claude CLI fail."""
+    """Raised when all retries to the underlying Antigravity SDK fail."""
 
 
-def _get_semaphore() -> asyncio.Semaphore:
-    """Lazy semaphore — must be created inside a running event loop."""
-    global _SEMAPHORE
-    if _SEMAPHORE is None:
-        _SEMAPHORE = asyncio.Semaphore(_CONCURRENT_LLM_CALLS)
-    return _SEMAPHORE
+class _NonTransientStopError(RuntimeError):
+    """Raised when the model terminates with a non-retryable StopReason."""
+
+    def __init__(self, message: str, *, stop_reason: types.StopReason) -> None:
+        super().__init__(message)
+        self.stop_reason = stop_reason
 
 
-def _is_transient_sdk_error(exc: BaseException) -> bool:
-    """Decide whether a failed call is worth retrying.
-
-    Prefer typed SDK errors; fall back to string heuristics for the non-actionable
-    "error result: success" the SDK surfaces when the CLI exits oddly.
-    """
-    if isinstance(exc, CLINotFoundError):
-        return False  # CLI is missing/misconfigured — retrying won't help.
-    if isinstance(exc, TimeoutError | ProcessError | CLIConnectionError | CLIJSONDecodeError):
-        return True
-    msg = str(exc)
-    return (
-        "error result: success" in msg
-        or "Unknown error" in msg
-        or "error result: unknown" in msg
-    )
-
-
-def _build_user_message(text: str, images: list[ImageInput]) -> dict[str, Any]:
-    """Build a streaming-input user message with text + image content blocks.
-
-    Images are sent as proper Anthropic content blocks (base64 source) so the
-    model actually *sees* them. Passing a base64 data URL inside the text prompt
-    does NOT work — the CLI never decodes it and the model hallucinates.
-    """
-    content: list[dict[str, Any]] = [{"type": "text", "text": text}]
-    for media_type, data in images:
-        content.append(
-            {
-                "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": media_type,
-                    "data": base64.b64encode(data).decode("ascii"),
-                },
-            }
-        )
+def auth_summary() -> dict[str, str | bool]:
+    """Return a non-secret summary of LLM authentication configuration."""
+    if _use_vertex():
+        project = os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()
+        location = os.environ.get("GOOGLE_CLOUD_LOCATION", "").strip()
+        configured = bool(project and location)
+        return {
+            "mode": "vertex" if configured else "unconfigured",
+            "configured": configured,
+            "vertex": True,
+            "has_project": bool(project),
+            "has_location": bool(location),
+        }
+    has_api_key = bool(os.environ.get("GEMINI_API_KEY", "").strip())
     return {
-        "type": "user",
-        "session_id": "",
-        "message": {"role": "user", "content": content},
-        "parent_tool_use_id": None,
+        "mode": "api_key" if has_api_key else "unconfigured",
+        "configured": has_api_key,
+        "vertex": False,
     }
 
 
-async def _consume_query(
-    prompt: str | AsyncIterator[dict[str, Any]], options: ClaudeAgentOptions
-) -> tuple[str, bool, dict[str, Any] | None]:
-    """Drain a single-turn query into (concatenated_text, saw_thinking, usage_dict).
-
-    `usage_dict` is the raw `ResultMessage.usage` dict (or None if the SDK didn't
-    emit one) — used by the caller for observability only; never required.
-    """
-    chunks: list[str] = []
-    saw_thinking = False
-    usage: dict[str, Any] | None = None
-    async for msg in query(prompt=prompt, options=options):
-        if isinstance(msg, AssistantMessage):
-            for block in msg.content:
-                if isinstance(block, TextBlock):
-                    chunks.append(block.text)
-                elif isinstance(block, ThinkingBlock):
-                    saw_thinking = True
-        elif isinstance(msg, ResultMessage):
-            # Defensive: SDK shape may shift; never let observability break a call.
-            try:
-                if msg.usage is not None:
-                    usage = msg.usage
-            except (AttributeError, KeyError):
-                usage = None
-    return "".join(chunks).strip(), saw_thinking, usage
+def _get_semaphore() -> asyncio.Semaphore:
+    """Return a concurrency semaphore bound to the currently running event loop."""
+    loop = asyncio.get_running_loop()
+    sem = _SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(_CONCURRENT_LLM_CALLS)
+        _SEMAPHORES[loop] = sem
+    return sem
 
 
-async def _collect_text(
-    prompt: str,
+def _is_transient_sdk_error(exc: BaseException) -> bool:
+    """Decide whether a failed call is worth retrying."""
+    if isinstance(
+        exc,
+        AntigravityValidationError | AntigravityCancelledError | ToolExecutionError,
+    ):
+        return False
+    stop_reason = getattr(exc, "stop_reason", None)
+    if stop_reason == types.StopReason.QUOTA_EXHAUSTED:
+        return False
+    msg = str(exc).upper()
+    if (
+        "QUOTA_EXHAUSTED" in msg
+        or "QUOTA EXHAUSTED" in msg
+        or "API_KEY" in msg
+        or "UNAUTHENTICATED" in msg
+        or "PERMISSION_DENIED" in msg
+    ):
+        return False
+    if isinstance(exc, TimeoutError | AntigravityConnectionError | AntigravityExecutionError):
+        return True
+    return (
+        "UNAVAILABLE" in msg
+        or "DEADLINE_EXCEEDED" in msg
+        or "CONNECTION" in msg
+        or "TEMPORARY" in msg
+    )
+
+
+def _build_agent_config(
+    *,
     system_prompt: str,
     model: str | None = None,
-    images: list[ImageInput] | None = None,
-    output_schema: dict[str, Any] | None = None,
-) -> str:
-    """Run a single-turn query and concatenate all assistant text blocks.
-
-    Wrapped with a concurrency semaphore (to keep parallel CLI subprocesses
-    sane) and a small retry loop for transient SDK errors. When `images` are
-    given, the prompt is sent as a streaming user message with image content
-    blocks (text-only callers keep the plain-string fast path). When
-    `output_schema` is given (and PHARMA_AD_JSON_SCHEMA is on), the CLI is asked
-    to constrain output to that JSON schema.
-    """
-    output_format = (
-        {"type": "json_schema", "schema": output_schema}
-        if output_schema and _JSON_SCHEMA_ENABLED
-        else None
-    )
-    # SAFETY INVARIANT: permission_mode="bypassPermissions" skips ALL permission
-    # prompts, so it is only safe because allowed_tools=[] makes the agent pure
-    # text-in/text-out (it cannot run Bash, edit files, or hit the network). These
-    # two MUST stay together — never grant tools here without also dropping
-    # bypassPermissions, or untrusted creative text could drive tool calls.
-    options = ClaudeAgentOptions(
-        system_prompt=system_prompt,
-        model=model or DEFAULT_MODEL,
-        allowed_tools=[],
-        max_turns=1,
-        permission_mode="bypassPermissions",
-        # None keeps the CLI default (thinking on); ThinkingConfigDisabled turns
-        # it off. Controlled by PHARMA_AD_THINKING.
-        thinking=_THINKING_CONFIG,
-        output_format=output_format,
-    )
-
-    def _make_prompt() -> str | AsyncIterator[dict[str, Any]]:
-        # Plain string for text-only calls; a fresh single-message stream when we
-        # have images (the async iterable is consumed once, so rebuild per retry).
-        if not images:
-            return prompt
-
-        async def _stream() -> AsyncIterator[dict[str, Any]]:
-            yield _build_user_message(prompt, images)
-
-        return _stream()
-
+    response_schema: type[BaseModel] | None = None,
+) -> LocalAgentConfig:
+    """Build a locked-down LocalAgentConfig with all tools and subagents disabled."""
     resolved_model = model or DEFAULT_MODEL
+    options = (
+        None
+        if _thinking_enabled()
+        else GeminiModelOptions(thinking_level=ThinkingLevel.MINIMAL)
+    )
+    if _use_vertex():
+        project = os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip() or None
+        location = os.environ.get("GOOGLE_CLOUD_LOCATION", "").strip() or None
+        endpoint: GeminiAPIEndpoint | VertexEndpoint = VertexEndpoint(
+            project=project,
+            location=location,
+            options=options,
+        )
+        # Pass vertex/project/location at top level too so LocalAgentConfig's
+        # default image model inherits VertexEndpoint instead of GeminiAPIEndpoint.
+        return LocalAgentConfig(
+            system_instructions=system_prompt,
+            # SAFETY INVARIANT: never expose built-in tools or subagents to untrusted ad copy.
+            capabilities=CapabilitiesConfig(enabled_tools=[], enable_subagents=False),
+            response_schema=response_schema,
+            models=[
+                ModelTarget(
+                    name=resolved_model,
+                    types=[ModelType.TEXT],
+                    endpoint=endpoint,
+                )
+            ],
+            vertex=True,
+            project=project,
+            location=location,
+        )
+
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip() or None
+    endpoint = GeminiAPIEndpoint(
+        api_key=api_key,
+        options=options,
+    )
+    return LocalAgentConfig(
+        system_instructions=system_prompt,
+        # SAFETY INVARIANT: never expose built-in tools or subagents to untrusted ad copy.
+        capabilities=CapabilitiesConfig(enabled_tools=[], enable_subagents=False),
+        response_schema=response_schema,
+        models=[
+            ModelTarget(
+                name=resolved_model,
+                types=[ModelType.TEXT],
+                endpoint=endpoint,
+            )
+        ],
+        vertex=False,
+        api_key=api_key,
+    )
+
+
+def _build_prompt(
+    text: str, images: list[ImageInput] | None = None
+) -> str | list[str | Image]:
+    """Return a plain string for text-only calls, or `[text, Image, ...]` for vision."""
+    if not images:
+        return text
+    parts: list[str | Image] = [text]
+    for media_type, data in images:
+        parts.append(Image(data=data, mime_type=media_type))
+    return parts
+
+
+async def _execute_agent(
+    prompt: str | list[str | Image],
+    config: LocalAgentConfig,
+    *,
+    expect_structured: bool,
+) -> tuple[str | dict[str, Any], bool]:
+    """Run a single turn via Antigravity Agent and return `(payload, saw_thinking)`."""
+    async with Agent(config) as agent:
+        response = await agent.chat(prompt)
+        if expect_structured:
+            structured = await response.structured_output()
+            if structured is not None:
+                if isinstance(structured, dict):
+                    payload: str | dict[str, Any] = structured
+                elif isinstance(structured, BaseModel):
+                    payload = structured.model_dump()
+                elif isinstance(structured, str):
+                    payload = structured
+                else:
+                    payload = json.dumps(structured, ensure_ascii=False)
+            else:
+                payload = (await response.text()).strip()
+        else:
+            payload = (await response.text()).strip()
+
+        if response.stop_reason == types.StopReason.QUOTA_EXHAUSTED:
+            raise _NonTransientStopError(
+                f"Model stopped with {response.stop_reason.value}",
+                stop_reason=response.stop_reason,
+            )
+
+        saw_thinking = False
+        async for _thought in response.thoughts:
+            saw_thinking = True
+            break
+
+        _log_usage_metadata(response.usage_metadata, has_system_prompt=bool(config.system_instructions))
+        return payload, saw_thinking
+
+
+async def _run_with_retries(
+    *,
+    prompt: str | list[str | Image],
+    config: LocalAgentConfig,
+    resolved_model: str,
+    expect_structured: bool,
+) -> str | dict[str, Any]:
+    """Execute an agent call under the per-loop semaphore with timeout and retries."""
     last_exc: BaseException | None = None
     for attempt in range(_MAX_RETRIES + 1):
         try:
             async with _get_semaphore():
-                # Semaphore wait is outside wait_for, so a queued call isn't charged
-                # the timeout — only actual model time is.
                 started = time.perf_counter()
-                text, saw_thinking, usage = await asyncio.wait_for(
-                    _consume_query(_make_prompt(), options), timeout=_LLM_TIMEOUT
+                payload, saw_thinking = await asyncio.wait_for(
+                    _execute_agent(prompt, config, expect_structured=expect_structured),
+                    timeout=_LLM_TIMEOUT,
                 )
                 elapsed = time.perf_counter() - started
+                out_chars = (
+                    len(payload)
+                    if isinstance(payload, str)
+                    else len(json.dumps(payload, ensure_ascii=False))
+                )
                 _log_call_observability(
                     resolved_model=resolved_model,
                     elapsed=elapsed,
                     saw_thinking=saw_thinking,
-                    out_chars=len(text),
-                    usage=usage,
-                    has_system_prompt=bool(system_prompt),
+                    out_chars=out_chars,
                 )
-                return text
-        except Exception as e:  # noqa: BLE001 — SDK raises bare Exception
+                return payload
+        except Exception as e:  # noqa: BLE001 — SDK raises mixed exception types
             last_exc = e
             if attempt < _MAX_RETRIES and _is_transient_sdk_error(e):
-                # Exponential backoff + small uniform jitter so a wave of 6
-                # parallel retries doesn't lockstep into the CLI all at once.
                 delay = _RETRY_INITIAL_DELAY * (2**attempt) + random.uniform(0, 0.5)
                 logger.warning(
-                    "Transient Claude SDK error (attempt %s/%s): %s — retrying in %.1fs",
+                    "Transient Antigravity SDK error (attempt %s/%s): %s — retrying in %.1fs",
                     attempt + 1,
                     _MAX_RETRIES + 1,
                     e,
@@ -279,8 +332,33 @@ async def _collect_text(
             break
 
     raise LLMUnavailableError(
-        f"Claude CLI failed after {_MAX_RETRIES + 1} attempt(s): {last_exc}"
+        f"Antigravity SDK failed after {_MAX_RETRIES + 1} attempt(s): {last_exc}"
     ) from last_exc
+
+
+async def _collect_text(
+    prompt: str,
+    system_prompt: str,
+    model: str | None = None,
+    images: list[ImageInput] | None = None,
+    response_schema: type[BaseModel] | None = None,
+) -> str:
+    """Run a single-turn Antigravity call and return text (JSON-serializing dicts)."""
+    resolved_model = model or DEFAULT_MODEL
+    config = _build_agent_config(
+        system_prompt=system_prompt,
+        model=resolved_model,
+        response_schema=response_schema,
+    )
+    payload = await _run_with_retries(
+        prompt=_build_prompt(prompt, images),
+        config=config,
+        resolved_model=resolved_model,
+        expect_structured=response_schema is not None,
+    )
+    if isinstance(payload, dict):
+        return json.dumps(payload, ensure_ascii=False)
+    return payload
 
 
 def _log_call_observability(
@@ -289,39 +367,44 @@ def _log_call_observability(
     elapsed: float,
     saw_thinking: bool,
     out_chars: int,
-    usage: dict[str, Any] | None,
-    has_system_prompt: bool,
 ) -> None:
-    """Log per-call timing + token usage. Defensive — never raises."""
-    global _PROMPT_CACHE_WARNED
-    try:
-        in_tokens = (usage or {}).get("input_tokens")
-        out_tokens = (usage or {}).get("output_tokens")
-        cache_read = (usage or {}).get("cache_read_input_tokens")
-        cache_create = (usage or {}).get("cache_creation_input_tokens")
-    except (AttributeError, KeyError):
-        in_tokens = out_tokens = cache_read = cache_create = None
-
-    # Promote to INFO when cache_read is observed so it stands out; otherwise
-    # respect the existing PHARMA_AD_TIMING gate.
-    cache_hit = isinstance(cache_read, int) and cache_read > 0
-    if _TIMING or cache_hit:
+    """Log per-call latency metadata when PHARMA_AD_TIMING is enabled."""
+    if _TIMING:
         logger.info(
-            "llm call: model=%s elapsed=%.1fs thinking=%s out_chars=%d "
-            "in=%s out=%s cache_read=%s cache_create=%s",
+            "llm call: model=%s elapsed=%.1fs thinking=%s out_chars=%d",
             resolved_model,
             elapsed,
             saw_thinking,
             out_chars,
-            in_tokens,
-            out_tokens,
-            cache_read,
-            cache_create,
         )
 
-    # One-shot hint when we have a non-empty system prompt but never see a cache
-    # hit — likely means the static prompt isn't being cached (too short, or
-    # changing on every call). Cheap signal, no auto-fix.
+
+def _log_usage_metadata(
+    usage: UsageMetadata | None,
+    *,
+    has_system_prompt: bool,
+) -> None:
+    """Log token usage metadata when available. Defensive — never raises."""
+    global _PROMPT_CACHE_WARNED
+    if usage is None:
+        return
+    try:
+        in_tokens = usage.prompt_token_count
+        out_tokens = usage.candidates_token_count
+        thoughts_tokens = usage.thoughts_token_count
+        cache_read = usage.cached_content_token_count
+    except AttributeError:
+        return
+
+    cache_hit = isinstance(cache_read, int) and cache_read > 0
+    if _TIMING or cache_hit:
+        logger.info(
+            "llm usage: in=%s out=%s thoughts=%s cache_read=%s",
+            in_tokens,
+            out_tokens,
+            thoughts_tokens,
+            cache_read,
+        )
     if (
         not _PROMPT_CACHE_WARNED
         and has_system_prompt
@@ -335,31 +418,33 @@ def _log_call_observability(
         _PROMPT_CACHE_WARNED = True
 
 
-def _extract_json(raw: str) -> str:
-    """Pull the first JSON object/array out of free-form model output.
-
-    Models sometimes wrap JSON in ```json ... ``` fences or prefix it with prose.
-    We try fenced blocks first, then fall back to the first balanced { ... } / [ ... ].
-    Raises LLMOutputError with a self-describing message if no JSON span is found —
-    that's clearer than letting the caller chase a downstream JSONDecodeError.
-    """
-    fenced = _JSON_BLOCK_RE.search(raw)
-    if fenced:
-        return fenced.group(1)
-    # Find first top-level JSON value.
-    for opener, closer in (("{", "}"), ("[", "]")):
-        start = raw.find(opener)
-        if start == -1:
+def _find_json_span(text: str) -> str | None:
+    """Return the earliest valid JSON object or array substring in `text`."""
+    for match in _JSON_START_RE.finditer(text):
+        start = match.start()
+        try:
+            obj, end = _JSON_DECODER.raw_decode(text, start)
+        except json.JSONDecodeError:
             continue
-        depth = 0
-        for i in range(start, len(raw)):
-            ch = raw[i]
-            if ch == opener:
-                depth += 1
-            elif ch == closer:
-                depth -= 1
-                if depth == 0:
-                    return raw[start : i + 1]
+        if isinstance(obj, dict | list):
+            return text[start:end]
+    return None
+
+
+def _extract_json(raw: str) -> str:
+    """Pull the first valid JSON object/array out of free-form model output.
+
+    Tries fenced code blocks first, then scans from each `{` or `[` with
+    `json.JSONDecoder().raw_decode` so brackets, braces, and escaped quotes
+    inside JSON strings are handled accurately.
+    """
+    for fenced in _JSON_BLOCK_RE.finditer(raw):
+        span = _find_json_span(fenced.group(1))
+        if span is not None:
+            return span
+    span = _find_json_span(raw)
+    if span is not None:
+        return span
     raise LLMOutputError(
         f"no JSON object or array found in model output: {raw[:200]!r}"
     )
@@ -373,26 +458,35 @@ async def run_json(
     model: str | None = None,
     images: list[ImageInput] | None = None,
 ) -> T:
-    """Call Claude, parse the response as JSON, validate against `schema`."""
-    # Skip model_json_schema() unless the CLI's structured-output path is on —
-    # otherwise the schema is computed only to be discarded inside _collect_text.
-    output_schema = schema.model_json_schema() if _JSON_SCHEMA_ENABLED else None
-    raw = await _collect_text(
-        prompt=prompt,
+    """Call Antigravity SDK with native `response_schema`, falling back to text JSON parsing."""
+    resolved_model = model or DEFAULT_MODEL
+    config = _build_agent_config(
         system_prompt=system_prompt,
-        model=model,
-        images=images,
-        output_schema=output_schema,
+        model=resolved_model,
+        response_schema=schema,
     )
-    payload = _extract_json(raw)
-    try:
-        data = json.loads(payload)
-    except json.JSONDecodeError as e:
-        raise LLMOutputError(f"Model returned invalid JSON:\n{raw[:500]}") from e
+    result = await _run_with_retries(
+        prompt=_build_prompt(prompt, images),
+        config=config,
+        resolved_model=resolved_model,
+        expect_structured=True,
+    )
+    if isinstance(result, dict):
+        data: Any = result
+        raw_for_error = json.dumps(result, ensure_ascii=False)
+    else:
+        payload = _extract_json(result)
+        raw_for_error = result
+        try:
+            data = json.loads(payload)
+        except json.JSONDecodeError as e:
+            raise LLMOutputError(f"Model returned invalid JSON:\n{result[:500]}") from e
     try:
         return schema.model_validate(data)
     except ValidationError as e:
-        raise LLMOutputError(f"Model JSON did not match {schema.__name__}: {e}\nRaw: {raw[:500]}") from e
+        raise LLMOutputError(
+            f"Model JSON did not match {schema.__name__}: {e}\nRaw: {raw_for_error[:500]}"
+        ) from e
 
 
 async def run_text(
@@ -404,5 +498,8 @@ async def run_text(
 ) -> str:
     """Same as run_json but returns raw text — used by the editor agent."""
     return await _collect_text(
-        prompt=prompt, system_prompt=system_prompt, model=model, images=images
+        prompt=prompt,
+        system_prompt=system_prompt,
+        model=model,
+        images=images,
     )
