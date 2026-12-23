@@ -1,13 +1,9 @@
-"""Persona-specific Streamlit renderers for `ComplianceReport`.
+"""Pure-Python report renderers and export formatters for `ComplianceReport`.
 
-Two views over the *same* `ComplianceReport`:
-- `render_legal_view`    — severity-first summary, precedents inline, rewrites
-                           demoted to an expander. Optimised for risk review.
-- `render_marketer_view` — rewrite variants up top with quality badges,
-                           findings table focused on intent + suggested fix,
-                           law subpoints and precedents collapsed.
-
-Pure-Python helpers live in `_shared` (Streamlit-free, easy to unit-test).
+UI-framework-free helpers shared by the FastAPI Web UI, CLI, and Telegram bot:
+- `_shared` — label tables, severity badges, precedent formatting, table rows
+- `export`  — inline annotation segments, word diffs, plain-text/Markdown/HTML
+              report formatters, and Telegram HTML chunks
 """
 from __future__ import annotations
 
@@ -38,8 +34,6 @@ from .export import (
     format_plain_text_report,
     format_telegram_chunks,
 )
-from .legal_view import render_legal_view
-from .marketer_view import render_marketer_view
 
 __all__ = [
     "AnnotatedSegment",
@@ -60,8 +54,6 @@ __all__ = [
     "format_severity_badge",
     "format_table_rows",
     "format_telegram_chunks",
-    "render_legal_view",
-    "render_marketer_view",
     "render_violations_table_html",
     "score_badge",
     "severity_emoji",

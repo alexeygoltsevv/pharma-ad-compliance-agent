@@ -1,11 +1,7 @@
-"""Pure-Python helpers shared by the Streamlit persona views.
+"""Pure-Python helpers shared across report renderers and export formatters.
 
-Kept Streamlit-free so they can be unit-tested without spinning up a Streamlit
-runtime — the actual `render_*_view` modules at the package level depend on
-`streamlit` and are smoke-tested only.
-
-Anything used by both `legal_view` and `marketer_view` lives here. UI-only
-concerns (column layouts, expanders, tabs) live in the per-persona modules.
+Kept UI-framework-free so they can be unit-tested cleanly and reused by the
+FastAPI Web UI, CLI, and Telegram bot.
 """
 from __future__ import annotations
 

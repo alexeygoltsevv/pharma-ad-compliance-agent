@@ -1,9 +1,4 @@
-"""Unit tests for the persona-renderer package.
-
-The pure-Python helpers in `renderers._shared` get full coverage. The
-Streamlit-facing modules (`legal_view`, `marketer_view`) are only smoke-tested
-for clean import and signature — full UI rendering is verified manually.
-"""
+"""Unit tests for the pure-Python renderer package (`_shared` and `export` wiring)."""
 from __future__ import annotations
 
 import pytest
@@ -14,12 +9,14 @@ from pharma_ad_compliance.renderers import (
     RULE_ARTICLE_REFS,
     RULE_LABELS,
     SEVERITY_BADGE,
+    format_html_report,
+    format_markdown_report,
+    format_plain_text_report,
     format_precedent_full,
     format_precedents_line,
     format_severity_badge,
     format_table_rows,
-    render_legal_view,
-    render_marketer_view,
+    format_telegram_chunks,
     render_violations_table_html,
     score_badge,
     severity_emoji,
@@ -361,19 +358,16 @@ def test_render_violations_table_html_includes_table_styles():
     assert "<thead>" in html
 
 
-# ─── smoke-test the Streamlit-facing renderers ────────────────────────────────
+# ─── package export smoke test ────────────────────────────────────────────────
 
 
-def test_render_legal_view_callable():
-    assert callable(render_legal_view)
+def test_renderer_module_exports_cleanly():
+    """Package re-exports pure-Python shared and export helpers cleanly."""
+    import pharma_ad_compliance.renderers as r
+    import pharma_ad_compliance.renderers.export as exp
 
-
-def test_render_marketer_view_callable():
-    assert callable(render_marketer_view)
-
-
-def test_renderer_module_imports_cleanly():
-    """Importing the modules shouldn't fail (no top-level Streamlit side-effects)."""
-    import pharma_ad_compliance.renderers as r  # noqa: F401
-    import pharma_ad_compliance.renderers.legal_view as lv  # noqa: F401
-    import pharma_ad_compliance.renderers.marketer_view as mv  # noqa: F401
+    assert callable(format_markdown_report)
+    assert callable(format_html_report)
+    assert callable(format_plain_text_report)
+    assert callable(format_telegram_chunks)
+    assert r.format_markdown_report is exp.format_markdown_report
