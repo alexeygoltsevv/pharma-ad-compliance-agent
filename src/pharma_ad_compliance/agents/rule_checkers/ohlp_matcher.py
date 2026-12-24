@@ -8,12 +8,15 @@
 """
 from __future__ import annotations
 
+import logging
 import re
 
 from ...schemas import DrugClass, ParsedCreative, ProductContext, RuleId, Severity, Violation
-from ._base import check_rule
+from ._base import _MAX_OHLP_CONTEXT_CHARS, check_rule
 
+logger = logging.getLogger(__name__)
 RULE_ID = RuleId.OHLP_MISMATCH
+_TRUNCATION_SUFFIX = "\n[...усечено...]"
 
 FOCUS = """\
 Проверь соответствие утверждений рекламного креатива утверждённым разделам ОХЛП / ИМП
@@ -87,16 +90,78 @@ def _scan_stopwords(text: str, product_context: ProductContext) -> list[Violatio
     return violations
 
 
-def _format_ohlp_context(product_context: ProductContext) -> str:
+def _allocate_section_budgets(lengths: list[int], budget: int) -> list[int]:
+    """Water-fill budget so short ОХЛП sections stay intact and only long ones trim."""
+    if budget <= 0 or not lengths:
+        return [0] * len(lengths)
+    allocations = [0] * len(lengths)
+    remaining = budget
+    pending = list(range(len(lengths)))
+    while pending:
+        share = remaining // len(pending)
+        if share <= 0:
+            for idx in pending[:remaining]:
+                allocations[idx] = 1
+            break
+        fitted = [idx for idx in pending if lengths[idx] <= share]
+        if not fitted:
+            extra = remaining - share * len(pending)
+            for pos, idx in enumerate(pending):
+                allocations[idx] = share + (1 if pos < extra else 0)
+            break
+        for idx in fitted:
+            allocations[idx] = lengths[idx]
+            remaining -= lengths[idx]
+        fitted_set = set(fitted)
+        pending = [idx for idx in pending if idx not in fitted_set]
+    return allocations
+
+
+def _format_ohlp_context(
+    product_context: ProductContext,
+    *,
+    max_chars: int = _MAX_OHLP_CONTEXT_CHARS,
+) -> str:
     header_parts = [f"Препарат: {product_context.name}"]
     if product_context.inn:
         header_parts.append(f"МНН: {product_context.inn}")
     if product_context.ohlp_version_label:
         header_parts.append(f"Версия ОХЛП: {product_context.ohlp_version_label}")
-    lines = [" | ".join(header_parts)]
-    for section in product_context.ohlp_sections:
-        lines.append(f"\n[{section.code}] {section.title}\n{section.content}")
-    return "\n".join(lines)
+    header_line = " | ".join(header_parts)
+
+    section_headers = [
+        f"\n\n[{section.code}] {section.title}\n"
+        for section in product_context.ohlp_sections
+    ]
+    section_contents = [section.content for section in product_context.ohlp_sections]
+    full_text = header_line + "".join(
+        sh + sc for sh, sc in zip(section_headers, section_contents, strict=True)
+    )
+    if len(full_text) <= max_chars:
+        return full_text
+
+    logger.warning(
+        "%s: ОХЛП context for %s truncated from %d to %d chars across %d section(s)",
+        RULE_ID.value,
+        product_context.name,
+        len(full_text),
+        max_chars,
+        len(section_contents),
+    )
+    overhead = len(header_line) + sum(len(sh) for sh in section_headers)
+    content_budget = max(0, max_chars - overhead)
+    lengths = [len(sc) for sc in section_contents]
+    allocations = _allocate_section_budgets(lengths, content_budget)
+    parts = [header_line]
+    for sh, content, limit in zip(section_headers, section_contents, allocations, strict=True):
+        if limit >= len(content):
+            trimmed = content
+        elif limit > len(_TRUNCATION_SUFFIX):
+            trimmed = content[: limit - len(_TRUNCATION_SUFFIX)] + _TRUNCATION_SUFFIX
+        else:
+            trimmed = content[:limit]
+        parts.append(sh + trimmed)
+    return "".join(parts)
 
 
 async def check(
@@ -115,18 +180,14 @@ async def check(
         return violations
 
     ohlp_block = _format_ohlp_context(product_context)
-    combined_rag = (
-        f"{ohlp_block}\n\n{rag_context.strip()}"
-        if rag_context and rag_context.strip()
-        else ohlp_block
-    )
     ohlp_violations = await check_rule(
         parsed=parsed,
         drug_class=drug_class,
         rule_id=RULE_ID,
         focus_instruction=FOCUS,
         user_feedback=user_feedback,
-        rag_context=combined_rag,
+        rag_context=rag_context,
+        ohlp_context=ohlp_block,
     )
     return violations + ohlp_violations
 

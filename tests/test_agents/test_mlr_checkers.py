@@ -4,6 +4,7 @@ from __future__ import annotations
 import inspect
 import io
 import json
+import logging
 
 import pytest
 from PIL import Image, ImageDraw
@@ -12,6 +13,7 @@ from pharma_ad_compliance.agents.rule_checkers import (
     ALL_CHECKERS,
     art5_comparisons,
     art18_1_erir,
+    art24_other,
     art25_supplements,
     banner_geometry,
     ohlp_matcher,
@@ -469,8 +471,8 @@ async def test_art5_comparisons_forces_rule_id_and_forwards_rag_context(monkeypa
     assert "reference_context" in captured["system_prompt"]
 
 
-async def test_check_rule_bounds_rag_context_and_registry_exposes_9_checkers(monkeypatch):
-    """check_rule caps oversized rag_context; ALL_CHECKERS has 9 entries accepting rag_context."""
+async def test_check_rule_bounds_rag_context_and_registry_exposes_9_checkers(monkeypatch, caplog):
+    """check_rule caps oversized rag_context with warning; ALL_CHECKERS has 9 entries accepting rag_context."""
     captured_prompt = ""
 
     async def fake_collect(*, prompt, system_prompt, **_kwargs):
@@ -483,14 +485,16 @@ async def test_check_rule_bounds_rag_context_and_registry_exposes_9_checkers(mon
         fake_collect,
     )
     parsed = ParsedCreative(source_kind="text", extracted_text="Тестовый текст")
-    await check_rule(
-        parsed=parsed,
-        drug_class=DrugClass.OTC,
-        rule_id=RuleId.ART24_OTHER,
-        focus_instruction="Проверь.",
-        rag_context="A" * 20_000,
-    )
+    with caplog.at_level(logging.WARNING):
+        await check_rule(
+            parsed=parsed,
+            drug_class=DrugClass.OTC,
+            rule_id=RuleId.ART24_OTHER,
+            focus_instruction="Проверь.",
+            rag_context="A" * 20_000,
+        )
     assert captured_prompt.count("A") == 8000
+    assert any("rag_context truncated" in r.message for r in caplog.records)
 
     assert len(ALL_CHECKERS) == 9
     assert art5_comparisons.check in ALL_CHECKERS
@@ -500,3 +504,216 @@ async def test_check_rule_bounds_rag_context_and_registry_exposes_9_checkers(mon
     for checker in ALL_CHECKERS:
         sig = inspect.signature(checker)
         assert "rag_context" in sig.parameters
+
+
+def test_banner_geometry_includes_wrapped_3_line_middle_line_and_passes_at_6_pct():
+    """Review Focus #3: wrapped 3-line disclaimer keeps non-anchor middle line (6.0% passes)."""
+    parsed = ParsedCreative(
+        source_kind="image",
+        extracted_text=(
+            "Имеются противопоказания.\n"
+            "Внимательно изучите текст на упаковке\n"
+            "и проконсультируйтесь со специалистом."
+        ),
+        image_size=(1000, 1000),
+        ocr_boxes=(
+            OcrBox(text="Имеются противопоказания.", x1=0, y1=940, x2=1000, y2=960, confidence=0.99),
+            OcrBox(
+                text="Внимательно изучите текст на упаковке",
+                x1=0,
+                y1=960,
+                x2=1000,
+                y2=980,
+                confidence=0.98,
+            ),
+            OcrBox(
+                text="и проконсультируйтесь со специалистом.",
+                x1=0,
+                y1=980,
+                x2=1000,
+                y2=1000,
+                confidence=0.97,
+            ),
+        ),
+    )
+
+    metrics, violations = banner_geometry.evaluate_banner_geometry(parsed, DrugClass.OTC)
+    assert metrics is not None
+    assert len(metrics.disclaimer_boxes) == 3
+    assert metrics.disclaimer_area_pct == pytest.approx(6.0, abs=0.01)
+    assert metrics.passed is True
+    assert violations == []
+
+    # Adjacent "БАД." prefix line right above anchored disclaimer is included.
+    parsed_bad = ParsedCreative(
+        source_kind="image",
+        extracted_text="БАД.\nНе является лекарственным средством.",
+        image_size=(1000, 1000),
+        ocr_boxes=(
+            OcrBox(text="БАД.", x1=0, y1=895, x2=1000, y2=945, confidence=0.99),
+            OcrBox(
+                text="Не является лекарственным средством.",
+                x1=0,
+                y1=945,
+                x2=1000,
+                y2=1000,
+                confidence=0.99,
+            ),
+        ),
+    )
+    metrics_bad, violations_bad = banner_geometry.evaluate_banner_geometry(
+        parsed_bad, DrugClass.BAD
+    )
+    assert metrics_bad is not None
+    assert len(metrics_bad.disclaimer_boxes) == 2
+    assert metrics_bad.disclaimer_area_pct == pytest.approx(10.5, abs=0.01)
+    assert metrics_bad.passed is True
+    assert violations_bad == []
+
+
+def test_banner_geometry_excludes_headline_bad_and_doctor_claims_from_area():
+    """Headlines with 'БАД', 'врачами', 'специалистов' must not inflate disclaimer area."""
+    parsed_bad = ParsedCreative(
+        source_kind="image",
+        extracted_text=(
+            "БАД Омега-3\n"
+            "Рекомендовано врачами\n"
+            "Выбор специалистов\n"
+            "Не является лекарственным средством"
+        ),
+        image_size=(1000, 1000),
+        ocr_boxes=(
+            OcrBox(text="БАД Омега-3", x1=50, y1=50, x2=750, y2=150, confidence=0.99),
+            OcrBox(text="Рекомендовано врачами", x1=50, y1=170, x2=750, y2=250, confidence=0.98),
+            OcrBox(text="Выбор специалистов", x1=50, y1=270, x2=750, y2=350, confidence=0.98),
+            OcrBox(
+                text="Не является лекарственным средством",
+                x1=0,
+                y1=970,
+                x2=1000,
+                y2=1000,
+                confidence=0.99,
+            ),
+        ),
+    )
+    metrics_bad, violations_bad = banner_geometry.evaluate_banner_geometry(
+        parsed_bad, DrugClass.BAD
+    )
+    assert metrics_bad is not None
+    assert len(metrics_bad.disclaimer_boxes) == 1
+    assert metrics_bad.disclaimer_area_pct == pytest.approx(3.0, abs=0.01)
+    assert metrics_bad.passed is False
+    assert len(violations_bad) == 1
+    assert violations_bad[0].rule_id == RuleId.ART24_DISCLAIMER_AREA
+    assert violations_bad[0].severity == Severity.CRITICAL
+
+    parsed_otc = ParsedCreative(
+        source_kind="image",
+        extracted_text=(
+            "Рекомендовано врачами\n"
+            "Выбор специалистов\n"
+            "Имеются противопоказания, проконсультируйтесь со специалистом"
+        ),
+        image_size=(1000, 1000),
+        ocr_boxes=(
+            OcrBox(text="Рекомендовано врачами", x1=50, y1=100, x2=750, y2=200, confidence=0.99),
+            OcrBox(text="Выбор специалистов", x1=50, y1=220, x2=750, y2=320, confidence=0.98),
+            OcrBox(
+                text="Имеются противопоказания, проконсультируйтесь со специалистом",
+                x1=100,
+                y1=940,
+                x2=800,
+                y2=980,
+                confidence=0.99,
+            ),
+        ),
+    )
+    metrics_otc, violations_otc = banner_geometry.evaluate_banner_geometry(
+        parsed_otc, DrugClass.OTC
+    )
+    assert metrics_otc is not None
+    assert len(metrics_otc.disclaimer_boxes) == 1
+    assert metrics_otc.disclaimer_area_pct == pytest.approx(2.8, abs=0.01)
+    assert metrics_otc.passed is False
+    assert len(violations_otc) == 1
+    assert violations_otc[0].severity == Severity.CRITICAL
+
+
+async def test_ohlp_matcher_preserves_sections_past_8000_chars_and_warns_when_cap_exceeded(
+    monkeypatch, caplog
+):
+    """ОХЛП >8k reaches prompt intact; ОХЛП >24k balances sections and logs warning."""
+    captured_prompts: list[str] = []
+
+    async def fake_collect(*, prompt, system_prompt, **_kwargs):
+        captured_prompts.append(prompt)
+        return json.dumps({"violations": []})
+
+    monkeypatch.setattr(
+        "pharma_ad_compliance.agents.rule_checkers._base._collect_text",
+        fake_collect,
+    )
+    parsed = ParsedCreative(source_kind="text", extracted_text="Препарат для взрослых и детей.")
+
+    ctx_10k = ProductContext(
+        name="ДлинныйОХЛП",
+        drug_class=DrugClass.OTC,
+        ohlp_sections=(
+            OhlpSection(code="4.1", title="Показания к применению", content="А" * 10_000),
+            OhlpSection(code="4.2", title="Режим дозирования", content="Детям старше 12 лет."),
+            OhlpSection(code="4.3", title="Противопоказания", content="Противопоказано при беременности."),
+        ),
+    )
+    with caplog.at_level(logging.WARNING):
+        await ohlp_matcher.check(
+            parsed,
+            DrugClass.OTC,
+            product_context=ctx_10k,
+            rag_context="Прецедент ФАС: дело 123.",
+        )
+    assert len(captured_prompts) == 1
+    assert "А" * 10_000 in captured_prompts[0]
+    assert "Детям старше 12 лет." in captured_prompts[0]
+    assert "Противопоказано при беременности." in captured_prompts[0]
+    assert "Прецедент ФАС: дело 123." in captured_prompts[0]
+    assert not [r for r in caplog.records if "truncated" in r.message]
+
+    ctx_28k = ProductContext(
+        name="ОченьДлинныйОХЛП",
+        drug_class=DrugClass.OTC,
+        ohlp_sections=(
+            OhlpSection(code="4.1", title="Показания к применению", content="Б" * 28_000),
+            OhlpSection(code="4.2", title="Режим дозирования", content="Детям старше 12 лет."),
+            OhlpSection(code="4.3", title="Противопоказания", content="Противопоказано при беременности."),
+        ),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await ohlp_matcher.check(parsed, DrugClass.OTC, product_context=ctx_28k)
+    assert len(captured_prompts) == 2
+    assert "Детям старше 12 лет." in captured_prompts[1]
+    assert "Противопоказано при беременности." in captured_prompts[1]
+    assert "усечено" in captured_prompts[1]
+    assert any("truncated" in r.message for r in caplog.records)
+
+    # Raw ohlp_context > 24k passed straight to check_rule also logs a warning and caps length.
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        await check_rule(
+            parsed=parsed,
+            drug_class=DrugClass.OTC,
+            rule_id=RuleId.OHLP_MISMATCH,
+            focus_instruction="Проверь.",
+            ohlp_context="Z" * 30_000,
+        )
+    assert captured_prompts[-1].count("Z") == 24_000
+    assert any("ohlp_context truncated" in r.message for r in caplog.records)
+
+
+def test_art24_other_delegates_missing_bad_disclaimer_to_art25():
+    """art24_other must not instruct flagging missing БАД disclaimer as ART24_OTHER."""
+    focus_lower = art24_other.FOCUS.lower()
+    assert "art25_supplements" in focus_lower
+    assert "art25_bad" in focus_lower
+    assert "не отмечай отсутствие обязательной пометки" in focus_lower
+    assert "флагируй как critical с rule_id art24_other" not in focus_lower
