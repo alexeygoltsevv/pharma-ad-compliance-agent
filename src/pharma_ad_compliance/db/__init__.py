@@ -1,0 +1,58 @@
+"""Corporate PostgreSQL/pgvector schema, async sessions, and tenant-scoped repositories."""
+from .models import (
+    EMBEDDING_DIM,
+    AuditLog,
+    Base,
+    Brand,
+    CheckRun,
+    EmbeddingVector,
+    KnowledgeEntry,
+    Membership,
+    OhlpChunk,
+    OhlpVersion,
+    Organization,
+    Product,
+    User,
+)
+from .repositories import (
+    AuditRepository,
+    BrandRepository,
+    CheckRunRepository,
+    KnowledgeRepository,
+    OhlpChunkData,
+    ProductRepository,
+    TenantScope,
+)
+from .session import (
+    create_db_engine,
+    create_session_factory,
+    get_database_url,
+    init_schema,
+)
+
+__all__ = [
+    "AuditLog",
+    "AuditRepository",
+    "Base",
+    "Brand",
+    "BrandRepository",
+    "CheckRun",
+    "CheckRunRepository",
+    "EMBEDDING_DIM",
+    "EmbeddingVector",
+    "KnowledgeEntry",
+    "KnowledgeRepository",
+    "Membership",
+    "OhlpChunk",
+    "OhlpChunkData",
+    "OhlpVersion",
+    "Organization",
+    "Product",
+    "ProductRepository",
+    "TenantScope",
+    "User",
+    "create_db_engine",
+    "create_session_factory",
+    "get_database_url",
+    "init_schema",
+]
