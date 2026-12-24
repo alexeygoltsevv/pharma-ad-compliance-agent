@@ -240,6 +240,26 @@ def _resolve_database_url(database_url: str | None) -> str:
     return get_database_url()
 
 
+_DEFAULT_RETENTION_DAYS = 30
+
+
+def _resolve_retention_days() -> int:
+    raw = os.environ.get("PHARMA_AD_RETENTION_DAYS", "").strip()
+    if not raw:
+        return _DEFAULT_RETENTION_DAYS
+    try:
+        days = int(raw)
+    except ValueError as exc:
+        raise ValueError(
+            "PHARMA_AD_RETENTION_DAYS должен быть целым положительным числом (>= 1)."
+        ) from exc
+    if days < 1:
+        raise ValueError(
+            "PHARMA_AD_RETENTION_DAYS должен быть целым положительным числом (>= 1)."
+        )
+    return days
+
+
 async def _bootstrap_admin(
     *,
     db_url: str,
@@ -257,6 +277,7 @@ async def _bootstrap_admin(
         raise ValueError("Укажите корректный email (--email).")
     if not password.strip():
         raise ValueError("Пароль (--password) не может быть пустым.")
+    retention_days = _resolve_retention_days()
 
     slug = _slugify_org(clean_org)
     engine = create_db_engine(db_url)
@@ -270,7 +291,11 @@ async def _bootstrap_admin(
             ).scalar_one_or_none()
             org_status = "existing"
             if org_row is None:
-                org_row = Organization(name=clean_org, slug=slug)
+                org_row = Organization(
+                    name=clean_org,
+                    slug=slug,
+                    retention_days=retention_days,
+                )
                 session.add(org_row)
                 await session.flush()
                 org_status = "created"

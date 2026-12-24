@@ -688,6 +688,77 @@ def test_init_admin_requires_database_url_and_nonblank_password(
     assert blank_pw.exit_code == 1
 
 
+def test_init_admin_applies_and_validates_retention_days(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'retention.db'}"
+    monkeypatch.setenv("PHARMA_AD_RETENTION_DAYS", "14")
+    created = runner.invoke(
+        app,
+        [
+            "init-admin",
+            "--org",
+            "Retention Pharma",
+            "--email",
+            "admin@retention.ru",
+            "--password",
+            "RetPass-123!",
+            "--database-url",
+            db_url,
+        ],
+    )
+    assert created.exit_code == 0, _plain(created.stdout + getattr(created, "stderr", ""))
+
+    # Re-running init-admin on an existing org must preserve its stored retention_days.
+    monkeypatch.setenv("PHARMA_AD_RETENTION_DAYS", "7")
+    rerun = runner.invoke(
+        app,
+        [
+            "init-admin",
+            "--org",
+            "Retention Pharma",
+            "--email",
+            "admin@retention.ru",
+            "--password",
+            "RetPass-123!",
+            "--database-url",
+            db_url,
+        ],
+    )
+    assert rerun.exit_code == 0, _plain(rerun.stdout + getattr(rerun, "stderr", ""))
+
+    async def _fetch_retention() -> int:
+        engine = create_db_engine(db_url)
+        session_factory = create_session_factory(engine)
+        try:
+            async with session_factory() as session:
+                org = (await session.execute(select(Organization))).scalar_one()
+                return int(org.retention_days)
+        finally:
+            await engine.dispose()
+
+    assert asyncio.run(_fetch_retention()) == 14
+
+    for bad_val in ("0", "-5", "abc"):
+        monkeypatch.setenv("PHARMA_AD_RETENTION_DAYS", bad_val)
+        bad = runner.invoke(
+            app,
+            [
+                "init-admin",
+                "--org",
+                "Bad Retention Org",
+                "--email",
+                "bad@retention.ru",
+                "--password",
+                "BadPass-123!",
+                "--database-url",
+                db_url,
+            ],
+        )
+        assert bad.exit_code == 1, f"expected exit 1 for PHARMA_AD_RETENTION_DAYS={bad_val!r}"
+        assert "PHARMA_AD_RETENTION_DAYS" in _plain(bad.stdout + getattr(bad, "stderr", ""))
+
+
 def test_seed_fas_indexes_real_decisions_and_is_idempotent(
     runner: CliRunner, tmp_path: Path
 ) -> None:
@@ -699,13 +770,14 @@ def test_seed_fas_indexes_real_decisions_and_is_idempotent(
         ["seed-fas", "--database-url", db_url, "--no-embed"],
     )
     assert first.exit_code == 0, _plain(first.stdout + getattr(first, "stderr", ""))
+    assert f"inserted={expected_indexed}" in _plain(first.stdout)
 
     second = runner.invoke(
         app,
         ["seed-fas", "--database-url", db_url, "--no-embed"],
     )
     assert second.exit_code == 0, _plain(second.stdout + getattr(second, "stderr", ""))
-    assert "0" in _plain(second.stdout)
+    assert "inserted=0" in _plain(second.stdout)
 
     async def _count() -> tuple[int, list[KnowledgeEntry]]:
         engine = create_db_engine(db_url)

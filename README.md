@@ -268,7 +268,7 @@ FastAPI-сервер (`src/pharma_ad_compliance/server.py`) предоставл
 <sub>*При `PHARMA_AD_STRICT_RECHECK=1` для каждого варианта запускаются все 9 чекеров `ALL_CHECKERS`.</sub>
 
 Полный перечень переменных окружения — в [`.env.example`](.env.example). Основные группы:
-- **БД и RBAC**: `DATABASE_URL`, `PHARMA_AD_AUTH_MODE`, `PHARMA_AD_JWT_SECRET`, `PHARMA_AD_JWT_EXPIRE_MINUTES`, `PHARMA_AD_RETENTION_DAYS`, `PHARMA_AD_API_TOKEN`.
+- **БД и RBAC**: `DATABASE_URL`, `PHARMA_AD_AUTH_MODE`, `PHARMA_AD_JWT_SECRET`, `PHARMA_AD_JWT_EXPIRE_MINUTES`, `PHARMA_AD_RETENTION_DAYS` (начальное значение `organizations.retention_days` при создании организации через `compliance init-admin`; в рантайме приоритет имеет поле в БД), `PHARMA_AD_API_TOKEN`.
 - **LLM (РФ / on-prem)**: `PHARMA_AD_LLM_BASE_URL`, `PHARMA_AD_LLM_API_KEY`, `PHARMA_AD_MODEL`, `PHARMA_AD_FAST_MODEL`, `PHARMA_AD_JSON_SCHEMA_MODE`, `PHARMA_AD_LLM_TIMEOUT`, `PHARMA_AD_MAX_CONCURRENCY`, `PHARMA_AD_STRICT_RECHECK`, `PHARMA_AD_TIMING`.
 - **Vision / OCR**: `PHARMA_AD_VISION_BACKEND` (`local_ocr`/`vlm`/`hybrid`), `PHARMA_AD_VISION_BASE_URL`, `PHARMA_AD_VISION_MODEL`, `PHARMA_AD_OCR_CONFIG_PATH`, `PHARMA_AD_OCR_DET_MODEL_PATH`, `PHARMA_AD_OCR_REC_MODEL_PATH`, `PHARMA_AD_OCR_REC_KEYS_PATH`.
 - **RAG-эмбеддинги**: `PHARMA_AD_EMBED_BASE_URL`, `PHARMA_AD_EMBED_API_KEY`, `PHARMA_AD_EMBED_MODEL` (`BAAI/bge-m3`), `PHARMA_AD_EMBED_TIMEOUT`.
