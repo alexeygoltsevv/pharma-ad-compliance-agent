@@ -19,7 +19,7 @@ import re
 import time
 from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 from weakref import WeakKeyDictionary
 
 import httpx
@@ -144,14 +144,14 @@ def _parse_provider_host(base_url: str) -> str:
     """Extract only host[:port] from an http(s) URL, never credentials, path, or query."""
     if not base_url:
         return ""
-    parsed = urlparse(base_url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return ""
-    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
     try:
+        parsed = urlparse(base_url)
         port = parsed.port
     except ValueError:
         return ""
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return ""
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
     return f"{host}:{port}" if port is not None else host
 
 
@@ -307,17 +307,21 @@ def _parse_chat_completion(
     *,
     resolved_model: str,
     elapsed: float,
+    api_key: str | None = None,
+    base_url: str = "",
 ) -> str:
-    """Extract and sanitize assistant text from a 200 OK chat-completions response."""
+    """Extract and sanitize assistant text from a 2xx chat-completions response."""
     try:
         data = response.json()
     except ValueError as e:
-        raise LLMOutputError(f"LLM endpoint returned non-JSON body: {response.text[:300]!r}") from e
+        preview = _safe_preview(response.text, api_key=api_key, base_url=base_url)
+        raise LLMOutputError(f"LLM endpoint returned non-JSON body: {preview!r}") from e
 
     choices = data.get("choices") if isinstance(data, dict) else None
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        preview = _safe_preview(response.text, api_key=api_key, base_url=base_url)
         raise LLMOutputError(
-            f"LLM endpoint response missing non-empty choices: {response.text[:300]!r}"
+            f"LLM endpoint response missing non-empty choices: {preview!r}"
         )
 
     choice = choices[0]
@@ -331,8 +335,9 @@ def _parse_chat_completion(
 
     message = choice.get("message")
     if not isinstance(message, dict):
+        preview = _safe_preview(response.text, api_key=api_key, base_url=base_url)
         raise LLMOutputError(
-            f"LLM endpoint choice missing message object: {response.text[:300]!r}"
+            f"LLM endpoint choice missing message object: {preview!r}"
         )
 
     raw_content = _extract_message_content(message.get("content"))
@@ -349,10 +354,53 @@ def _parse_chat_completion(
     return cleaned
 
 
-def _redact_secret(text: str, secret: str | None) -> str:
-    if secret and secret in text:
-        return text.replace(secret, "[REDACTED]")
-    return text
+def _redact_secret(
+    text: str,
+    secret: str | None,
+    *,
+    base_url: str = "",
+) -> str:
+    """Redact API key and any credentials/query strings present in ``base_url``."""
+    redacted = text
+    replacements: list[tuple[str, str]] = []
+    if secret:
+        replacements.append((secret, "[REDACTED]"))
+    if base_url:
+        try:
+            parsed = urlparse(base_url)
+        except ValueError:
+            parsed = None
+        if parsed is not None:
+            if "@" in parsed.netloc:
+                safe_host = _parse_provider_host(base_url) or "[REDACTED]"
+                replacements.append((parsed.netloc, safe_host))
+            if parsed.password:
+                replacements.append((parsed.password, "[REDACTED]"))
+            if parsed.query:
+                replacements.append((f"?{parsed.query}", "?[REDACTED]"))
+                replacements.append((parsed.query, "[REDACTED]"))
+                for _key, value in parse_qsl(parsed.query, keep_blank_values=False):
+                    if len(value) >= 4:
+                        replacements.append((value, "[REDACTED]"))
+    seen: set[str] = set()
+    for token, mask in sorted(replacements, key=lambda item: len(item[0]), reverse=True):
+        if token in seen:
+            continue
+        seen.add(token)
+        if token in redacted:
+            redacted = redacted.replace(token, mask)
+    return redacted
+
+
+def _safe_preview(
+    text: str,
+    *,
+    api_key: str | None,
+    base_url: str = "",
+    limit: int = 300,
+) -> str:
+    """Redact secrets before truncating so secret prefixes cannot straddle the cut."""
+    return _redact_secret(text, api_key, base_url=base_url)[:limit]
 
 
 async def _run_with_retries(
@@ -375,7 +423,7 @@ async def _run_with_retries(
     base_messages = _build_messages(prompt, system_prompt, images=images)
     use_json_schema = response_schema is not None and config.json_schema_mode == "auto"
     schema_fallback_used = False
-    last_exc: BaseException | None = None
+    last_error_msg: str | None = None
     attempt = 0
 
     while attempt <= _MAX_RETRIES:
@@ -404,7 +452,7 @@ async def _run_with_retries(
                 )
             elapsed = time.perf_counter() - started
 
-            if response.status_code >= 400:
+            if response.status_code < 200 or response.status_code >= 300:
                 if (
                     use_json_schema
                     and not schema_fallback_used
@@ -420,12 +468,16 @@ async def _run_with_retries(
                     schema_fallback_used = True
                     continue
 
-                body_preview = _redact_secret(response.text[:300], config.api_key)
+                body_preview = _safe_preview(
+                    response.text,
+                    api_key=config.api_key,
+                    base_url=base_url,
+                )
                 status_err = RuntimeError(
                     f"HTTP {response.status_code} from {provider_host}: {body_preview}"
                 )
                 if attempt < _MAX_RETRIES and _is_transient_status(response.status_code):
-                    last_exc = status_err
+                    last_error_msg = str(status_err)
                     delay = _RETRY_INITIAL_DELAY * (2**attempt) + random.uniform(0, 0.5)
                     logger.warning(
                         "Transient LLM HTTP error (attempt %s/%s): %s — retrying in %.1fs",
@@ -446,18 +498,26 @@ async def _run_with_retries(
                 response,
                 resolved_model=resolved_model,
                 elapsed=elapsed,
+                api_key=config.api_key,
+                base_url=base_url,
             )
         except (LLMOutputError, LLMUnavailableError):
             raise
+        except (httpx.UnsupportedProtocol, httpx.InvalidURL) as exc:
+            redacted_exc = _redact_secret(str(exc), config.api_key, base_url=base_url)
+            raise LLMUnavailableError(
+                f"Invalid LLM endpoint URL ({provider_host}): {redacted_exc}"
+            ) from None
         except (TimeoutError, httpx.TimeoutException, httpx.TransportError) as exc:
-            last_exc = exc
+            redacted_exc = _redact_secret(str(exc), config.api_key, base_url=base_url)
+            last_error_msg = redacted_exc
             if attempt < _MAX_RETRIES:
                 delay = _RETRY_INITIAL_DELAY * (2**attempt) + random.uniform(0, 0.5)
                 logger.warning(
                     "Transient LLM transport error (attempt %s/%s): %s — retrying in %.1fs",
                     attempt + 1,
                     _MAX_RETRIES + 1,
-                    exc,
+                    redacted_exc,
                     delay,
                 )
                 await asyncio.sleep(delay)
@@ -466,8 +526,9 @@ async def _run_with_retries(
             break
 
     raise LLMUnavailableError(
-        f"LLM endpoint ({provider_host}) failed after {_MAX_RETRIES + 1} attempt(s): {last_exc}"
-    ) from last_exc
+        f"LLM endpoint ({provider_host}) failed after {_MAX_RETRIES + 1} attempt(s): "
+        f"{last_error_msg}"
+    ) from None
 
 
 async def _collect_text(

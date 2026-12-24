@@ -468,5 +468,102 @@ async def test_json_schema_fallback_does_not_burn_transient_retry_budget(
     assert all("response_format" not in body for body in calls[1:])
 
 
+async def test_redacts_secret_straddling_truncation_boundary_and_transport_parse_errors(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    _clear_llm_env(monkeypatch)
+    secret = "sk-secret-key-12345"
+    monkeypatch.setenv("PHARMA_AD_LLM_API_KEY", secret)
+    monkeypatch.setenv(
+        "PHARMA_AD_LLM_BASE_URL",
+        "https://svcuser:svcpass@llm.example.ru/v1?token=query-secret-999",
+    )
+    monkeypatch.setattr("pharma_ad_compliance.agents._llm.asyncio.sleep", _async_noop)
+
+    def auth_echo_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, text=("x" * 295) + secret)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_async_client(auth_echo_handler))
+    with pytest.raises(LLMUnavailableError) as exc_info:
+        await run_text(prompt="hi", system_prompt="sys")
+    err_msg = str(exc_info.value)
+    assert secret not in err_msg
+    assert "sk-se" not in err_msg
+    assert "svcpass" not in err_msg
+    assert "query-secret-999" not in err_msg
+
+    def transport_leak_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(
+            f"failed {request.url} key={secret} svcpass query-secret-999",
+            request=request,
+        )
+
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_async_client(transport_leak_handler))
+    with (
+        caplog.at_level(logging.WARNING, logger="pharma_ad_compliance.agents._llm"),
+        pytest.raises(LLMUnavailableError) as transport_exc,
+    ):
+        await run_text(prompt="hi", system_prompt="sys")
+    combined = str(transport_exc.value) + "\n" + "\n".join(r.message for r in caplog.records)
+    assert secret not in combined
+    assert "svcuser" not in combined
+    assert "svcpass" not in combined
+    assert "query-secret-999" not in combined
+
+    def malformed_leak_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=("z" * 295) + secret)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_async_client(malformed_leak_handler))
+    with pytest.raises(LLMOutputError) as parse_exc:
+        await run_text(prompt="hi", system_prompt="sys")
+    parse_msg = str(parse_exc.value)
+    assert secret not in parse_msg
+    assert "sk-se" not in parse_msg
+
+
+@pytest.mark.parametrize("bad_url", ["ftp://llm.example.ru/v1", "http://[::1"])
+async def test_invalid_or_unsupported_url_fails_fast_without_retry(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_url: str,
+):
+    from pharma_ad_compliance.agents import _llm
+
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setenv("PHARMA_AD_LLM_BASE_URL", bad_url)
+    monkeypatch.setattr("pharma_ad_compliance.agents._llm.asyncio.sleep", _async_noop)
+
+    real_post = _llm._post_chat_completions
+    calls = {"n": 0}
+
+    async def counting_post(**kwargs):
+        calls["n"] += 1
+        return await real_post(**kwargs)
+
+    monkeypatch.setattr(_llm, "_post_chat_completions", counting_post)
+
+    with pytest.raises(LLMUnavailableError):
+        await run_text(prompt="hi", system_prompt="sys")
+    assert calls["n"] == 1
+
+
+async def test_redirect_302_raises_llm_unavailable_without_retry(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _clear_llm_env(monkeypatch)
+    monkeypatch.setattr("pharma_ad_compliance.agents._llm.asyncio.sleep", _async_noop)
+    calls = {"n": 0}
+
+    def redirect_handler(_request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(302, headers={"Location": "https://other.example/redirect"})
+
+    monkeypatch.setattr(httpx, "AsyncClient", _mock_async_client(redirect_handler))
+    with pytest.raises(LLMUnavailableError) as exc_info:
+        await run_text(prompt="hi", system_prompt="sys")
+    assert "302" in str(exc_info.value)
+    assert calls["n"] == 1
+
+
 async def _async_noop(*_args, **_kwargs):
     return None
