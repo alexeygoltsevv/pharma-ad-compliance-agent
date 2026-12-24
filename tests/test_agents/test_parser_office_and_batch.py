@@ -280,3 +280,41 @@ async def test_parse_rejects_batch_creative_with_type_error(tmp_path: Path):
     img.write_bytes(_make_png_bytes())
     with pytest.raises(TypeError, match="parse_batch"):
         await parse(BatchImageCreative(image_paths=(img,)))
+
+
+def _rewrite_zip_entry(src: Path, dst: Path, entry_name: str, payload: bytes) -> None:
+    with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w") as zout:
+        for info in zin.infolist():
+            data = payload if info.filename == entry_name else zin.read(info.filename)
+            zout.writestr(info, data)
+
+
+async def test_parse_docx_and_pptx_convert_corrupt_xml_to_parser_input_error(tmp_path: Path):
+    valid_docx = tmp_path / "valid.docx"
+    document = docx.Document()
+    document.sections[0].header.paragraphs[0].text = "Заголовок"
+    document.add_paragraph("Тело документа")
+    document.save(valid_docx)
+
+    corrupt_docx = tmp_path / "corrupt_xml.docx"
+    _rewrite_zip_entry(valid_docx, corrupt_docx, "word/header1.xml", b"<w:hdr><unclosed")
+    with pytest.raises(ParserInputError, match="Не удалось прочитать DOCX"):
+        await parse(DocxCreative(docx_path=corrupt_docx))
+
+    minimal_docx = tmp_path / "minimal_malformed.docx"
+    with zipfile.ZipFile(minimal_docx, "w") as zf:
+        zf.writestr("[Content_Types].xml", '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"/>')
+        zf.writestr("word/document.xml", "<w:document/>")
+    with pytest.raises(ParserInputError, match="Не удалось прочитать DOCX"):
+        await parse(DocxCreative(docx_path=minimal_docx))
+
+    valid_pptx = tmp_path / "valid.pptx"
+    pres = pptx.Presentation()
+    slide = pres.slides.add_slide(pres.slide_layouts[5])
+    slide.shapes.add_textbox(Inches(1), Inches(1), Inches(3), Inches(1)).text_frame.text = "Слайд"
+    pres.save(valid_pptx)
+
+    corrupt_pptx = tmp_path / "corrupt_xml.pptx"
+    _rewrite_zip_entry(valid_pptx, corrupt_pptx, "ppt/slides/slide1.xml", b"<p:sld><unclosed")
+    with pytest.raises(ParserInputError, match="Не удалось прочитать PPTX"):
+        await parse(PptxCreative(pptx_path=corrupt_pptx))

@@ -11,6 +11,7 @@ from pharma_ad_compliance.schemas import (
     CaseRef,
     ComplianceReport,
     RewriteScore,
+    RuleId,
     Severity,
     Violation,
 )
@@ -176,9 +177,16 @@ def format_table_rows(
     """
     rows: list[dict[str, str]] = []
     for v in sort_violations_by_priority(report):
+        article_ref = RULE_ARTICLE_REFS.get(v.rule_id.value, "")
+        if article_ref and v.rule_id != RuleId.BRAND_STOPWORD:
+            source_line = f"📖 {article_ref} ФЗ-38"
+        elif article_ref:
+            source_line = f"📖 {article_ref}"
+        else:
+            source_line = ""
         comment_parts = [
             f"{SEVERITY_BADGE[v.severity]} {RULE_LABELS.get(v.rule_id.value, v.rule_id.value)}",
-            f"📖 {RULE_ARTICLE_REFS.get(v.rule_id.value, '')} ФЗ-38",
+            source_line,
             v.explanation,
         ]
         if include_intent and v.intent_hypothesis:

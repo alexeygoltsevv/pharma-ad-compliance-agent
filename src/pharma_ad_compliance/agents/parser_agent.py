@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import zipfile
+import zlib
 from collections.abc import Coroutine, Sequence
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from bs4 import BeautifulSoup
 from docx.opc.exceptions import PackageNotFoundError as DocxPackageNotFoundError
 from docx.table import Table as DocxTable
 from docx.text.paragraph import Paragraph as DocxParagraph
+from lxml import etree
 from pptx.enum.shapes import MSO_SHAPE_TYPE
 from pptx.exc import PackageNotFoundError as PptxPackageNotFoundError
 
@@ -517,51 +519,64 @@ def _extract_docx_container_lines(container: Any) -> list[str]:
     return lines
 
 
+_OFFICE_PARSE_ERRORS = (
+    zipfile.BadZipFile,
+    zipfile.LargeZipFile,
+    zlib.error,
+    etree.LxmlError,
+    AttributeError,
+    OSError,
+    KeyError,
+    ValueError,
+    RuntimeError,
+)
+
+
 def _extract_docx_sync(docx_path: Path) -> tuple[str, dict[str, str]]:
     try:
         document = docx.Document(str(docx_path))
-    except (DocxPackageNotFoundError, zipfile.BadZipFile, OSError, KeyError, ValueError) as exc:
+
+        headers: list[str] = []
+        seen_headers: set[str] = set()
+        footers: list[str] = []
+        seen_footers: set[str] = set()
+        odd_even = bool(document.settings.odd_and_even_pages_header_footer)
+
+        for section in document.sections:
+            header_objs = [section.header]
+            footer_objs = [section.footer]
+            if section.different_first_page_header_footer:
+                header_objs.append(section.first_page_header)
+                footer_objs.append(section.first_page_footer)
+            if odd_even:
+                header_objs.append(section.even_page_header)
+                footer_objs.append(section.even_page_footer)
+
+            for hdr in header_objs:
+                block = "\n".join(_extract_docx_container_lines(hdr)).strip()
+                if block and block not in seen_headers:
+                    seen_headers.add(block)
+                    headers.append(block)
+            for ftr in footer_objs:
+                block = "\n".join(_extract_docx_container_lines(ftr)).strip()
+                if block and block not in seen_footers:
+                    seen_footers.add(block)
+                    footers.append(block)
+
+        body_lines: list[str] = []
+        para_count = 0
+        table_count = 0
+        for item in document.iter_inner_content():
+            if isinstance(item, DocxParagraph):
+                text = item.text.strip()
+                if text:
+                    body_lines.append(text)
+                    para_count += 1
+            elif isinstance(item, DocxTable):
+                table_count += 1
+                body_lines.extend(_extract_docx_table_lines(item))
+    except (DocxPackageNotFoundError, *_OFFICE_PARSE_ERRORS) as exc:
         raise ParserInputError(f"Не удалось прочитать DOCX: {exc}") from exc
-
-    headers: list[str] = []
-    seen_headers: set[str] = set()
-    footers: list[str] = []
-    seen_footers: set[str] = set()
-    odd_even = bool(document.settings.odd_and_even_pages_header_footer)
-
-    for section in document.sections:
-        header_objs = [section.header]
-        footer_objs = [section.footer]
-        if section.different_first_page_header_footer:
-            header_objs.append(section.first_page_header)
-            footer_objs.append(section.first_page_footer)
-        if odd_even:
-            header_objs.append(section.even_page_header)
-            footer_objs.append(section.even_page_footer)
-
-        for hdr in header_objs:
-            block = "\n".join(_extract_docx_container_lines(hdr)).strip()
-            if block and block not in seen_headers:
-                seen_headers.add(block)
-                headers.append(block)
-        for ftr in footer_objs:
-            block = "\n".join(_extract_docx_container_lines(ftr)).strip()
-            if block and block not in seen_footers:
-                seen_footers.add(block)
-                footers.append(block)
-
-    body_lines: list[str] = []
-    para_count = 0
-    table_count = 0
-    for item in document.iter_inner_content():
-        if isinstance(item, DocxParagraph):
-            text = item.text.strip()
-            if text:
-                body_lines.append(text)
-                para_count += 1
-        elif isinstance(item, DocxTable):
-            table_count += 1
-            body_lines.extend(_extract_docx_table_lines(item))
 
     parts = [*headers, *body_lines, *footers]
     meta: dict[str, str] = {
@@ -622,22 +637,22 @@ def _extract_pptx_sync(
 ) -> tuple[int, list[list[str]], list[str], list[list[tuple[bytes, str]]]]:
     try:
         presentation = pptx.Presentation(str(pptx_path))
-    except (PptxPackageNotFoundError, zipfile.BadZipFile, OSError, KeyError, ValueError) as exc:
-        raise ParserInputError(f"Не удалось прочитать PPTX: {exc}") from exc
 
-    slide_texts: list[list[str]] = []
-    slide_notes: list[str] = []
-    slide_pictures: list[list[tuple[bytes, str]]] = []
-    for slide in presentation.slides:
-        lines: list[str] = []
-        pictures: list[tuple[bytes, str]] = []
-        _walk_pptx_shapes(slide.shapes, lines, pictures)
-        notes = ""
-        if slide.has_notes_slide and slide.notes_slide.notes_text_frame is not None:
-            notes = slide.notes_slide.notes_text_frame.text.strip()
-        slide_texts.append(lines)
-        slide_notes.append(notes)
-        slide_pictures.append(pictures)
+        slide_texts: list[list[str]] = []
+        slide_notes: list[str] = []
+        slide_pictures: list[list[tuple[bytes, str]]] = []
+        for slide in presentation.slides:
+            lines: list[str] = []
+            pictures: list[tuple[bytes, str]] = []
+            _walk_pptx_shapes(slide.shapes, lines, pictures)
+            notes = ""
+            if slide.has_notes_slide and slide.notes_slide.notes_text_frame is not None:
+                notes = slide.notes_slide.notes_text_frame.text.strip()
+            slide_texts.append(lines)
+            slide_notes.append(notes)
+            slide_pictures.append(pictures)
+    except (PptxPackageNotFoundError, *_OFFICE_PARSE_ERRORS) as exc:
+        raise ParserInputError(f"Не удалось прочитать PPTX: {exc}") from exc
 
     return len(slide_texts), slide_texts, slide_notes, slide_pictures
 
