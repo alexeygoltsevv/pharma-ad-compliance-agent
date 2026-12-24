@@ -285,7 +285,7 @@ async def test_embed_texts_calls_configured_rf_endpoint_without_foreign_egress(
     assert vectors == [[1.0, 0.0, 0.25], [0.0, 1.0, 0.5]]
 
 
-def test_load_embedding_config_falls_back_to_llm_env(
+def test_load_embedding_config_respects_origin_for_llm_api_key_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("PHARMA_AD_EMBED_BASE_URL", raising=False)
@@ -295,17 +295,93 @@ def test_load_embedding_config_falls_back_to_llm_env(
     monkeypatch.setenv("PHARMA_AD_LLM_BASE_URL", "http://10.0.0.5:8080/v1/")
     monkeypatch.setenv("PHARMA_AD_LLM_API_KEY", "shared-local-key")
 
+    # Unset PHARMA_AD_EMBED_BASE_URL inherits LLM URL and API key.
     cfg = load_embedding_config()
     assert cfg.base_url == "http://10.0.0.5:8080/v1"
     assert cfg.api_key == "shared-local-key"
     assert cfg.model == "BAAI/bge-m3"
     assert cfg.timeout_s == 30.0
 
+    # Same origin with explicit default port inherits PHARMA_AD_LLM_API_KEY.
+    monkeypatch.setenv("PHARMA_AD_LLM_BASE_URL", "https://llm.rf.internal/v1")
+    monkeypatch.setenv("PHARMA_AD_EMBED_BASE_URL", "https://llm.rf.internal:443/embed/v1")
+    same_https = load_embedding_config()
+    assert same_https.base_url == "https://llm.rf.internal:443/embed/v1"
+    assert same_https.api_key == "shared-local-key"
+
+    monkeypatch.setenv("PHARMA_AD_LLM_BASE_URL", "http://llm.rf.internal:80/v1")
+    monkeypatch.setenv("PHARMA_AD_EMBED_BASE_URL", "http://llm.rf.internal/embed/v1")
+    same_http = load_embedding_config()
+    assert same_http.api_key == "shared-local-key"
+
+    # Cross-origin host, port, or scheme must NOT inherit PHARMA_AD_LLM_API_KEY.
+    for cross_url in (
+        "http://embed.other.internal/v1",
+        "http://llm.rf.internal:8001/v1",
+        "https://llm.rf.internal/v1",
+    ):
+        monkeypatch.setenv("PHARMA_AD_EMBED_BASE_URL", cross_url)
+        cross_cfg = load_embedding_config()
+        assert cross_cfg.api_key is None
+
+    # Explicit PHARMA_AD_EMBED_API_KEY always wins on cross-origin URLs.
+    monkeypatch.setenv("PHARMA_AD_EMBED_BASE_URL", "https://embed.other.internal/v1")
+    monkeypatch.setenv("PHARMA_AD_EMBED_API_KEY", "embed-only-key")
+    assert load_embedding_config().api_key == "embed-only-key"
+
+    monkeypatch.delenv("PHARMA_AD_EMBED_BASE_URL", raising=False)
+    monkeypatch.delenv("PHARMA_AD_EMBED_API_KEY", raising=False)
     monkeypatch.delenv("PHARMA_AD_LLM_BASE_URL", raising=False)
     monkeypatch.delenv("PHARMA_AD_LLM_API_KEY", raising=False)
     default_cfg = load_embedding_config()
     assert default_cfg.base_url == "http://127.0.0.1:8001/v1"
     assert default_cfg.api_key is None
+
+
+async def test_embed_texts_redacts_before_truncation_and_scrubs_base_url_secrets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "ultra-secret-embed-key"
+    query_secret = "query-secret-987"
+    password = "p@ssword-secret"
+    monkeypatch.setenv(
+        "PHARMA_AD_EMBED_BASE_URL",
+        f"https://svc:{password}@embed.internal/v1?token={query_secret}",
+    )
+    monkeypatch.setenv("PHARMA_AD_EMBED_API_KEY", secret)
+
+    # Echo query secret near start and API key straddling offset 300.
+    prefix_pad = "a" * 295
+    body_text = f"err {query_secret} pwd={password} " + prefix_pad[: 295 - len(f"err {query_secret} pwd={password} ")] + secret + " tail"
+    assert body_text.index(secret) == 295
+
+    def error_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text=body_text)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(error_handler)) as client:
+        with pytest.raises(EmbeddingError) as exc_info:
+            await embed_texts(["текст"], client=client)
+    msg = str(exc_info.value)
+    assert secret not in msg
+    assert "ultra" not in msg
+    assert query_secret not in msg
+    assert password not in msg
+    assert "500" in msg
+
+    # Verify HTTPError path also scrubs api_key, userinfo password with @, and query secret.
+    def transport_error(_request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(
+            f"failed https://svc:{password}@embed.internal/v1?token={query_secret} key={secret}"
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(transport_error)) as client:
+        with pytest.raises(EmbeddingError) as net_exc:
+            await embed_texts(["текст"], client=client)
+    net_msg = str(net_exc.value)
+    assert secret not in net_msg
+    assert query_secret not in net_msg
+    assert password not in net_msg
+    assert "svc:" not in net_msg
 
 
 async def test_embed_texts_validates_response_and_redacts_secrets(

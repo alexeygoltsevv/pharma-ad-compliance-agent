@@ -3,21 +3,19 @@ from __future__ import annotations
 
 import math
 import os
-import re
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
 
+from ..agents._llm import _parse_provider_host, _redact_secret, _safe_preview
+
 EMBEDDING_DIM = 1024
 
 _DEFAULT_EMBED_BASE_URL = "http://127.0.0.1:8001/v1"
 _DEFAULT_EMBED_MODEL = "BAAI/bge-m3"
 _DEFAULT_EMBED_TIMEOUT = 30.0
-
-_URL_USERINFO_RE = re.compile(r"(https?://)[^@\s/]+@")
-_URL_QUERY_RE = re.compile(r"(https?://[^\s?#]+)[?#][^\s]*")
 
 
 class EmbeddingError(RuntimeError):
@@ -34,40 +32,38 @@ class EmbeddingConfig:
     timeout_s: float
 
 
-def _parse_provider_host(base_url: str) -> str:
-    """Return `host[:port]` from an http(s) URL without credentials, path, or query."""
+def _parse_origin(base_url: str) -> tuple[str, str, int] | None:
+    """Return normalized `(scheme, hostname, port)` for an http(s) URL, or None if invalid."""
     try:
         parsed = urlparse(base_url)
         port = parsed.port
     except ValueError:
-        return ""
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return ""
-    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
-    return f"{host}:{port}" if port is not None else host
-
-
-def _redact_secret(text: str, api_key: str | None) -> str:
-    sanitized = text
-    if api_key:
-        sanitized = sanitized.replace(api_key, "***")
-    sanitized = _URL_USERINFO_RE.sub(r"\1***@", sanitized)
-    sanitized = _URL_QUERY_RE.sub(r"\1", sanitized)
-    return sanitized
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    default_port = 443 if scheme == "https" else 80
+    return scheme, parsed.hostname.lower(), port if port is not None else default_port
 
 
 def load_embedding_config() -> EmbeddingConfig:
-    """Load embedding settings dynamically from env vars with local/RF LLM fallbacks."""
-    base_url = (
-        os.environ.get("PHARMA_AD_EMBED_BASE_URL", "").strip()
-        or os.environ.get("PHARMA_AD_LLM_BASE_URL", "").strip()
-        or _DEFAULT_EMBED_BASE_URL
-    ).rstrip("/")
-    api_key = (
-        os.environ.get("PHARMA_AD_EMBED_API_KEY", "").strip()
-        or os.environ.get("PHARMA_AD_LLM_API_KEY", "").strip()
-        or None
-    )
+    """Load embedding settings dynamically from env vars with same-origin LLM fallbacks."""
+    embed_base_raw = os.environ.get("PHARMA_AD_EMBED_BASE_URL", "").strip()
+    llm_base_raw = os.environ.get("PHARMA_AD_LLM_BASE_URL", "").strip()
+    base_url = (embed_base_raw or llm_base_raw or _DEFAULT_EMBED_BASE_URL).rstrip("/")
+
+    embed_key = os.environ.get("PHARMA_AD_EMBED_API_KEY", "").strip() or None
+    llm_key = os.environ.get("PHARMA_AD_LLM_API_KEY", "").strip() or None
+    embed_origin = _parse_origin(embed_base_raw) if embed_base_raw else None
+    llm_origin = _parse_origin(llm_base_raw) if llm_base_raw else None
+    same_origin = embed_origin is not None and llm_origin is not None and embed_origin == llm_origin
+    if embed_key:
+        api_key = embed_key
+    elif llm_key and (not embed_base_raw or same_origin):
+        api_key = llm_key
+    else:
+        api_key = None
+
     model = os.environ.get("PHARMA_AD_EMBED_MODEL", "").strip() or _DEFAULT_EMBED_MODEL
 
     timeout_raw = os.environ.get("PHARMA_AD_EMBED_TIMEOUT", "").strip()
@@ -171,13 +167,18 @@ async def embed_texts(
             async with httpx.AsyncClient(timeout=config.timeout_s) as owned_client:
                 response = await _post(owned_client)
     except httpx.HTTPError as exc:
-        detail = _redact_secret(str(exc), config.api_key)
+        detail = _redact_secret(str(exc), config.api_key, base_url=config.base_url)
         raise EmbeddingError(
             f"Embedding endpoint {provider_host} request failed: {detail}"
         ) from None
 
     if response.status_code < 200 or response.status_code >= 300:
-        detail = _redact_secret(response.text[:300], config.api_key)
+        detail = _safe_preview(
+            response.text,
+            api_key=config.api_key,
+            base_url=config.base_url,
+            limit=300,
+        )
         raise EmbeddingError(
             f"Embedding endpoint {provider_host} returned HTTP {response.status_code}: {detail}"
         )
