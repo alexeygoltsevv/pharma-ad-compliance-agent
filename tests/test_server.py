@@ -872,22 +872,94 @@ def test_web_ui_index_serves_html_with_expected_controls(
     assert "/assets/app.js" in html
     assert "Юрист" in html
     assert "Бренд-менеджер" in html
-    assert "fonts.googleapis" not in html
-    assert "cdn." not in html.lower()
-    assert "unpkg.com" not in html.lower()
+    # Corporate RBAC login, brand/product/ОХЛП selector, catalog drawer
+    assert 'id="login-dialog"' in html
+    assert 'id="login-form"' in html
+    assert 'id="login-email"' in html
+    assert 'id="login-password"' in html
+    assert 'id="role-badge"' in html
+    assert 'id="logout-btn"' in html
+    assert 'id="brand-select"' in html
+    assert 'id="product-select"' in html
+    assert 'id="ohlp-version-badge"' in html
+    assert 'id="catalog-manage-btn"' in html
+    assert 'id="catalog-dialog"' in html
+    # Extended input tabs
+    assert "Текст" in html
+    assert "Баннер" in html
+    assert "Пакет баннеров (до 20)" in html
+    assert "PDF / DOCX / PPTX" in html
+    assert "Ссылка" in html
+    # Banner geometry, batch view, waiver, passport PDF, role-gated approve
+    assert 'id="kpi-banner-geometry"' in html
+    assert 'id="batch-results-view"' in html
+    assert 'id="waiver-note-input"' in html
+    assert 'id="passport-pdf-btn"' in html
+    assert "Скачать Паспорт пре-чека (PDF)" in html
+    assert "Утвердить в базу знаний" in html
+    # Air-gapped / zero CDN / zero Telegram
+    html_lower = html.lower()
+    assert "fonts.googleapis" not in html_lower
+    assert "cdn." not in html_lower
+    assert "unpkg.com" not in html_lower
+    assert "jsdelivr" not in html_lower
+    assert "cdnjs" not in html_lower
+    assert "telegram" not in html_lower
 
 
 def test_web_ui_assets_serve_matching_mime_types() -> None:
+    import re
+
     client, _stub = _make_client()
 
     css_resp = client.get("/assets/styles.css")
     assert css_resp.status_code == 200
     assert css_resp.headers["content-type"].startswith("text/css")
-    assert "fonts.googleapis" not in css_resp.text
+    assert "fonts.googleapis" not in css_resp.text.lower()
+    assert "cdn." not in css_resp.text.lower()
+    assert "telegram" not in css_resp.text.lower()
 
     js_resp = client.get("/assets/app.js")
     assert js_resp.status_code == 200
     assert "javascript" in js_resp.headers["content-type"].lower()
-    assert "/api/v1/check/stream" in js_resp.text
+    js = js_resp.text
+    for endpoint in (
+        "/api/v1/check/stream",
+        "/api/v1/auth/login",
+        "/api/v1/auth/me",
+        "/api/v1/brands",
+        "/api/v1/products",
+        "/api/v1/check/batch",
+        "/api/v1/reports/passport",
+        "/api/v1/history",
+    ):
+        assert endpoint in js, endpoint
+
+    # Zero unsafe HTML injection sinks in code (strip JS comments first)
+    js_no_comments = re.sub(r"//[^\n]*|/\*.*?\*/", "", js, flags=re.DOTALL)
+    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
+        assert not re.search(rf"\b{re.escape(sink)}\b", js_no_comments), f"Found sink: {sink}"
+    assert "telegram" not in js.lower()
+
+    # All 12 RuleId keys must be present in both RULE_LABELS and RULE_ARTICLE_REFS
+    labels_match = re.search(r"const RULE_LABELS\s*=\s*\{(.*?)\};", js, flags=re.DOTALL)
+    refs_match = re.search(r"const RULE_ARTICLE_REFS\s*=\s*\{(.*?)\};", js, flags=re.DOTALL)
+    assert labels_match is not None
+    assert refs_match is not None
+    labels_block = labels_match.group(1)
+    refs_block = refs_match.group(1)
+    for rule_id in RuleId:
+        assert re.search(rf"\b{re.escape(rule_id.value)}\s*:", labels_block), rule_id.value
+        assert re.search(rf"\b{re.escape(rule_id.value)}\s*:", refs_block), rule_id.value
+
+    # BRAND_STOPWORD must not have " ФЗ-38" appended unconditionally
+    assert "BRAND_STOPWORD" in js_no_comments
+    assert "formatRuleSource" in js_no_comments
+    # Incomplete check awareness (failed_checkers & banner_contrast_unavailable)
+    assert "banner_contrast_unavailable" in js_no_comments
+    assert "failed_checkers" in js_no_comments
+    # Auth token stored in sessionStorage, not localStorage
+    assert re.search(r"sessionStorage\.(?:getItem|setItem|removeItem)\(\s*TOKEN_STORAGE_KEY", js)
+    assert not re.search(r"localStorage\.(?:getItem|setItem|removeItem)\(\s*TOKEN_STORAGE_KEY", js)
 
 

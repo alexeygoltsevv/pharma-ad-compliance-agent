@@ -50,7 +50,7 @@
         </div>
         <div class="brand-text">
           <span class="brand-title">ФармКомплаенс</span>
-          <span class="brand-sub">Анализатор рекламы ЛС · ст. 24 ФЗ-38</span>
+          <span class="brand-sub">Анализатор рекламы ЛС · ФЗ-38 · ОХЛП / MLR</span>
         </div>
       </div>
     </div>
@@ -83,6 +83,24 @@
           <path d="M15.5 7.5l3 3"></path>
         </svg>
       </button>
+
+      <div id="user-pill" class="user-pill" hidden>
+        <span id="user-display-name" class="user-name"></span>
+        <span id="role-badge" class="role-badge">Автор</span>
+        <button
+          type="button"
+          id="logout-btn"
+          class="icon-btn icon-btn--sm"
+          title="Выйти из аккаунта"
+          aria-label="Выйти из аккаунта"
+        >
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+            <polyline points="16 17 21 12 16 7"></polyline>
+            <line x1="21" y1="12" x2="9" y2="12"></line>
+          </svg>
+        </button>
+      </div>
 
       <button
         type="button"
@@ -120,9 +138,10 @@
           <span id="app-version" class="version-chip">v—</span>
         </div>
         <p class="sidebar-desc">
-          Мультиагентная проверка рекламы лекарственных средств на соответствие
-          <strong>ФЗ-38 «О рекламе», ст. 24</strong>. Поддержка текста, баннеров,
-          ссылок и PDF-макетов.
+          Мультиагентная проверка рекламы ЛС и БАД на соответствие
+          <strong>ФЗ-38 «О рекламе»</strong> (ст. 5, 18.1, 24, 25),
+          <strong>ОХЛП/ИМП</strong> и редполитике бренда. Поддержка текста,
+          баннеров, пакетов ресайзов, PDF / DOCX / PPTX и ссылок.
         </p>
         <dl class="model-meta">
           <div>
@@ -138,9 +157,17 @@
 
       <section class="sidebar-section">
         <div class="sidebar-section-head">
-          <h2 class="sidebar-heading">История сессии</h2>
+          <h2 id="history-heading" class="sidebar-heading">История сессии</h2>
           <span id="history-count" class="count-chip tabular">0</span>
         </div>
+        <select
+          id="history-brand-filter"
+          class="compact-select history-filter"
+          aria-label="Фильтр истории по бренду"
+          hidden
+        >
+          <option value="">Все доступные бренды</option>
+        </select>
         <div id="history-list" class="history-list" role="list">
           <p class="history-empty">Завершённые проверки появятся здесь для быстрого переключения.</p>
         </div>
@@ -149,7 +176,7 @@
       <section class="sidebar-section">
         <details class="ref-details">
           <summary class="ref-summary">
-            <span>Справочник ст. 24 ФЗ-38</span>
+            <span>Справочник норм ФЗ-38 и MLR</span>
             <svg class="chevron" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polyline points="6 9 12 15 18 9"></polyline>
             </svg>
@@ -178,8 +205,8 @@
           <div>
             <h1 id="input-heading" class="page-title">Проверка рекламного креатива</h1>
             <p class="page-subtitle">
-              Загрузите материал или выберите демо-пресет — 6 параллельных чекеров,
-              подбор прецедентов ФАС и compliant-варианты переписки.
+              Загрузите материал или выберите демо-пресет — параллельные чекеры ФЗ-38,
+              сверка с ОХЛП/стоп-словами, прецеденты ФАС и compliant-варианты переписки.
             </p>
           </div>
           <button
@@ -195,6 +222,35 @@
         </div>
 
         <div id="input-card-body" class="input-card-body">
+          <!-- Corporate Brand / Product / ОХЛП Selector (shown in RBAC mode) -->
+          <div id="brand-product-bar" class="brand-product-bar" hidden>
+            <div class="bp-fields">
+              <div class="bp-field">
+                <label for="brand-select" class="bp-label">Бренд</label>
+                <select id="brand-select" class="compact-select">
+                  <option value="">Выберите бренд…</option>
+                </select>
+              </div>
+              <div class="bp-field">
+                <label for="product-select" class="bp-label">Препарат / продукт</label>
+                <select id="product-select" class="compact-select" disabled>
+                  <option value="">Выберите препарат…</option>
+                </select>
+              </div>
+            </div>
+            <div class="bp-meta">
+              <span id="ohlp-version-badge" class="ohlp-badge ohlp-badge--missing">ОХЛП не загружена</span>
+              <button
+                type="button"
+                id="catalog-manage-btn"
+                class="secondary-btn ghost-btn--sm"
+                hidden
+              >
+                Бренды и ОХЛП
+              </button>
+            </div>
+          </div>
+
           <!-- Presets row -->
           <div class="presets-bar">
             <span class="presets-label">Быстрый старт:</span>
@@ -222,20 +278,27 @@
               </svg>
               <span>Баннер</span>
             </button>
+            <button type="button" class="seg-tab" role="tab" id="tab-batch" data-mode="batch" aria-selected="false" aria-controls="panel-batch" tabindex="-1">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="13" height="13" rx="2"></rect>
+                <path d="M8 21h11a2 2 0 0 0 2-2V8"></path>
+              </svg>
+              <span>Пакет баннеров (до 20)</span>
+            </button>
+            <button type="button" class="seg-tab" role="tab" id="tab-office" data-mode="office" aria-selected="false" aria-controls="panel-office" tabindex="-1">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                <polyline points="14 2 14 8 20 8"></polyline>
+                <path d="M9 15h6"></path>
+              </svg>
+              <span>PDF / DOCX / PPTX</span>
+            </button>
             <button type="button" class="seg-tab" role="tab" id="tab-url" data-mode="url" aria-selected="false" aria-controls="panel-url" tabindex="-1">
               <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
                 <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
               </svg>
               <span>Ссылка</span>
-            </button>
-            <button type="button" class="seg-tab" role="tab" id="tab-pdf" data-mode="pdf" aria-selected="false" aria-controls="panel-pdf" tabindex="-1">
-              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-                <polyline points="14 2 14 8 20 8"></polyline>
-                <path d="M9 15h6"></path>
-              </svg>
-              <span>PDF</span>
             </button>
           </div>
 
@@ -272,7 +335,7 @@
                 <line x1="12" y1="3" x2="12" y2="15"></line>
               </svg>
               <p class="dropzone-title">Перетащите баннер сюда или нажмите для выбора</p>
-              <p class="dropzone-hint">PNG, JPG, WEBP, GIF · до 20 МБ · текст извлекается через Vision OCR</p>
+              <p class="dropzone-hint">PNG, JPG, WEBP, GIF · до 20 МБ · Vision OCR и проверка площади/контраста дисклеймера</p>
             </div>
 
             <div id="image-preview-wrap" class="upload-preview" hidden>
@@ -282,6 +345,47 @@
                 <span id="image-preview-size" class="muted tabular"></span>
                 <button type="button" id="clear-image-file" class="ghost-btn ghost-btn--sm">Удалить файл</button>
               </div>
+            </div>
+          </div>
+
+          <div id="panel-batch" class="tab-panel" role="tabpanel" aria-labelledby="tab-batch" hidden>
+            <div id="batch-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Загрузить пакет изображений баннеров">
+              <input id="batch-file-input" type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif,.png,.jpg,.jpeg,.webp,.gif" hidden>
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="13" height="13" rx="2"></rect>
+                <path d="M8 21h11a2 2 0 0 0 2-2V8"></path>
+              </svg>
+              <p class="dropzone-title">Перетащите до 20 ресайзов баннеров сюда или нажмите для выбора</p>
+              <p class="dropzone-hint">PNG, JPG, WEBP, GIF · до 20 файлов · до 20 МБ каждый · всего до 100 МБ</p>
+            </div>
+
+            <div id="batch-summary-bar" class="batch-summary-bar" hidden>
+              <span id="batch-summary-text" class="tabular"></span>
+              <button type="button" id="clear-batch-files" class="ghost-btn ghost-btn--sm">Очистить все</button>
+            </div>
+            <ul id="batch-file-list" class="batch-file-list" aria-label="Выбранные баннеры"></ul>
+          </div>
+
+          <div id="panel-office" class="tab-panel" role="tabpanel" aria-labelledby="tab-office" hidden>
+            <div id="office-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Загрузить PDF, DOCX или PPTX файл">
+              <input id="office-file-input" type="file" accept=".pdf,.docx,.pptx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.presentationml.presentation" hidden>
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                <polyline points="14 2 14 8 20 8"></polyline>
+                <path d="M12 18v-6"></path>
+                <path d="M9 15l3-3 3 3"></path>
+              </svg>
+              <p class="dropzone-title">Перетащите PDF, DOCX или PPTX сюда или нажмите для выбора</p>
+              <p class="dropzone-hint">Материалы, презентации, статьи, макеты лендингов и рассылок · до 20 МБ</p>
+            </div>
+
+            <div id="office-chip" class="file-chip" hidden>
+              <div class="file-chip-info">
+                <span id="office-file-badge" class="chip-badge">PDF</span>
+                <strong id="office-file-name"></strong>
+                <span id="office-file-size" class="muted tabular"></span>
+              </div>
+              <button type="button" id="clear-office-file" class="ghost-btn ghost-btn--sm">Удалить</button>
             </div>
           </div>
 
@@ -295,29 +399,6 @@
               placeholder="https://example.com/landing (можно без https://)"
             >
             <p class="field-hint">Проверяются только публичные http(s)-адреса. Внутренние и локальные IP заблокированы.</p>
-          </div>
-
-          <div id="panel-pdf" class="tab-panel" role="tabpanel" aria-labelledby="tab-pdf" hidden>
-            <div id="pdf-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Загрузить PDF-файл">
-              <input id="pdf-file-input" type="file" accept="application/pdf,.pdf" hidden>
-              <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-                <polyline points="14 2 14 8 20 8"></polyline>
-                <path d="M12 18v-6"></path>
-                <path d="M9 15l3-3 3 3"></path>
-              </svg>
-              <p class="dropzone-title">Перетащите PDF-файл сюда или нажмите для выбора</p>
-              <p class="dropzone-hint">Статьи, макеты лендингов и email-рассылок · до 20 МБ</p>
-            </div>
-
-            <div id="pdf-chip" class="file-chip" hidden>
-              <div class="file-chip-info">
-                <span class="chip-badge">PDF</span>
-                <strong id="pdf-file-name"></strong>
-                <span id="pdf-file-size" class="muted tabular"></span>
-              </div>
-              <button type="button" id="clear-pdf-file" class="ghost-btn ghost-btn--sm">Удалить</button>
-            </div>
           </div>
 
           <div id="input-error-banner" class="alert alert-error" role="alert" hidden>
@@ -430,14 +511,115 @@
         </div>
         <h2>Готово к проверке креатива</h2>
         <p>
-          Выберите один из демо-пресетов выше или вставьте собственный текст,
-          баннер, ссылку или PDF. Вы получите интерактивную подсветку нарушений,
-          прецеденты ФАС и до 3 compliant-вариантов переписки с оценкой качества.
+          Выберите один из демо-пресетов выше или загрузите текст, баннер,
+          пакет ресайзов (до 20), PDF / DOCX / PPTX или ссылку. Вы получите
+          интерактивную подсветку нарушений, проверку геометрии дисклеймера,
+          прецеденты ФАС и Паспорт пре-чека в PDF.
         </p>
+      </section>
+
+      <!-- Batch Results View -->
+      <section id="batch-results-view" class="results-view" hidden aria-label="Результаты пакетной проверки баннеров">
+        <div id="batch-verdict-banner" class="verdict-banner" role="status">
+          <div class="verdict-main">
+            <div id="batch-verdict-icon" class="verdict-icon" aria-hidden="true"></div>
+            <div>
+              <h2 id="batch-verdict-title" class="verdict-title">—</h2>
+              <p id="batch-verdict-desc" class="verdict-desc">—</p>
+            </div>
+          </div>
+          <div id="batch-verdict-meta" class="verdict-meta"></div>
+        </div>
+
+        <div class="kpi-grid">
+          <article class="kpi-card">
+            <span class="kpi-label">Файлов в пакете</span>
+            <strong id="batch-kpi-total" class="kpi-value tabular">0</strong>
+            <span class="kpi-sub">ресайзов баннеров</span>
+          </article>
+          <article class="kpi-card" id="batch-kpi-crit-card">
+            <span class="kpi-label">Критичных нарушений</span>
+            <strong id="batch-kpi-crit" class="kpi-value tabular">0</strong>
+            <span class="kpi-sub">суммарно по пакету</span>
+          </article>
+          <article class="kpi-card" id="batch-kpi-err-card">
+            <span class="kpi-label">Ошибок обработки</span>
+            <strong id="batch-kpi-err" class="kpi-value tabular">0</strong>
+            <span class="kpi-sub">не распознано</span>
+          </article>
+          <article class="kpi-card" id="batch-kpi-status-card">
+            <span class="kpi-label">Итог пакета</span>
+            <strong id="batch-kpi-status" class="kpi-value">—</strong>
+            <span id="batch-kpi-sub" class="kpi-sub">ст. 24 ФЗ-38</span>
+          </article>
+        </div>
+
+        <div id="batch-incomplete-alert" class="alert alert-warning" role="alert" hidden>
+          <div class="alert-content">
+            <strong>Частичный результат пакетной проверки</strong>
+            <p id="batch-incomplete-text"></p>
+          </div>
+        </div>
+
+        <section class="card" aria-labelledby="batch-matrix-heading">
+          <div class="section-head">
+            <h3 id="batch-matrix-heading" class="section-title">Матрица ресайзов баннеров</h3>
+            <p class="section-sub">Нажмите «Открыть», чтобы изучить отдельный баннер и варианты переписки</p>
+          </div>
+          <div class="table-wrap">
+            <table class="batch-table">
+              <thead>
+                <tr>
+                  <th scope="col">Файл</th>
+                  <th scope="col">Размер (px)</th>
+                  <th scope="col">Статус</th>
+                  <th scope="col">Крит. / Пред. / Рек.</th>
+                  <th scope="col">Дисклеймер (%)</th>
+                  <th scope="col">Контраст</th>
+                  <th scope="col">Комментарий / Ошибка</th>
+                  <th scope="col">Детали</th>
+                </tr>
+              </thead>
+              <tbody id="batch-matrix-body"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="card action-bar" aria-label="Действия с пакетным отчётом">
+          <div class="waiver-box">
+            <label for="batch-waiver-note-input" class="field-label">Примечание об исключении (Waiver) для Паспорта пакета</label>
+            <textarea
+              id="batch-waiver-note-input"
+              class="text-input text-input--sm"
+              rows="2"
+              placeholder="Опционально: комментарий юриста или медсоветника…"
+            ></textarea>
+          </div>
+          <div class="action-buttons">
+            <button type="button" id="batch-passport-pdf-btn" class="primary-btn btn-primary-passport">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                <polyline points="14 2 14 8 20 8"></polyline>
+                <line x1="12" y1="18" x2="12" y2="12"></line>
+                <polyline points="9 15 12 18 15 15"></polyline>
+              </svg>
+              <span>Скачать Паспорт пакета (PDF)</span>
+            </button>
+            <button type="button" id="batch-passport-html-btn" class="secondary-btn">
+              <span>Паспорт (HTML)</span>
+            </button>
+          </div>
+        </section>
       </section>
 
       <!-- Results View -->
       <section id="results-view" class="results-view" hidden aria-label="Результаты комплаенс-проверки">
+        <!-- Back to batch bar (shown when inspecting a single banner inside a batch) -->
+        <div id="batch-back-bar" class="batch-back-bar" hidden>
+          <button type="button" id="batch-back-btn" class="secondary-btn ghost-btn--sm">← Назад к матрице пакета</button>
+          <span id="batch-back-label" class="muted"></span>
+        </div>
+
         <!-- Verdict Banner -->
         <div id="verdict-banner" class="verdict-banner" role="status">
           <div class="verdict-main">
@@ -450,8 +632,8 @@
           <div id="verdict-meta" class="verdict-meta"></div>
         </div>
 
-        <!-- 4 Responsive KPI Cards -->
-        <div class="kpi-grid">
+        <!-- Responsive KPI Cards (Banner Geometry card shown when present) -->
+        <div id="single-kpi-grid" class="kpi-grid">
           <article class="kpi-card">
             <span class="kpi-label">Категория препарата</span>
             <strong id="kpi-drug-class" class="kpi-value">—</strong>
@@ -471,6 +653,11 @@
             <span class="kpi-label">Статус ФЗ-38</span>
             <strong id="kpi-fz38-status" class="kpi-value">—</strong>
             <span id="kpi-fz38-sub" class="kpi-sub">ст. 24</span>
+          </article>
+          <article class="kpi-card" id="kpi-banner-geometry" hidden>
+            <span class="kpi-label">Площадь дисклеймера</span>
+            <strong id="kpi-geo-area" class="kpi-value tabular">—</strong>
+            <span id="kpi-geo-contrast" class="kpi-sub">—</span>
           </article>
         </div>
 
@@ -578,7 +765,27 @@
 
         <!-- Action Bar -->
         <section class="card action-bar" aria-label="Действия с отчётом">
+          <div class="waiver-box">
+            <label for="waiver-note-input" class="field-label">Примечание об исключении (Waiver) для Паспорта пре-чека</label>
+            <textarea
+              id="waiver-note-input"
+              class="text-input text-input--sm"
+              rows="2"
+              placeholder="Опционально: обоснование юриста или медсоветника при согласовании с рисками…"
+            ></textarea>
+          </div>
+
           <div class="action-buttons">
+            <button type="button" id="passport-pdf-btn" class="primary-btn btn-primary-passport">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                <polyline points="14 2 14 8 20 8"></polyline>
+                <line x1="12" y1="18" x2="12" y2="12"></line>
+                <polyline points="9 15 12 18 15 15"></polyline>
+              </svg>
+              <span>Скачать Паспорт пре-чека (PDF)</span>
+            </button>
+
             <button type="button" id="copy-report-btn" class="secondary-btn">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
@@ -607,6 +814,7 @@
                 </svg>
               </button>
               <div id="export-menu" class="dropdown-menu" role="menu" hidden>
+                <button type="button" class="dropdown-item" role="menuitem" data-export-format="passport-html">Паспорт пре-чека (.html)</button>
                 <button type="button" class="dropdown-item" role="menuitem" data-export-format="md">Markdown (.md)</button>
                 <button type="button" class="dropdown-item" role="menuitem" data-export-format="html">HTML-отчёт (.html)</button>
                 <button type="button" class="dropdown-item" role="menuitem" data-export-format="json">JSON (.json)</button>
@@ -619,10 +827,10 @@
                 <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
                 <polyline points="22 4 12 14.01 9 11.01"></polyline>
               </svg>
-              <span id="approve-btn-label">Сохранить в базу знаний</span>
+              <span id="approve-btn-label">Утвердить в базу знаний</span>
             </button>
 
-            <button type="button" id="refine-toggle-btn" class="primary-btn" aria-expanded="false" aria-controls="refine-drawer">
+            <button type="button" id="refine-toggle-btn" class="secondary-btn" aria-expanded="false" aria-controls="refine-drawer">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polyline points="23 4 23 10 17 10"></polyline>
                 <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
@@ -660,7 +868,123 @@
     </main>
   </div>
 
-  <!-- Optional Bearer Token Modal -->
+  <!-- RBAC Login Modal -->
+  <dialog id="login-dialog" class="modal-dialog login-dialog" aria-labelledby="login-dialog-title">
+    <form id="login-form" class="modal-content">
+      <div class="modal-head">
+        <h2 id="login-dialog-title">Вход в корпоративный кабинет</h2>
+      </div>
+      <p class="muted">
+        Сервер работает в режиме RBAC. Войдите под корпоративной учётной записью.
+        Токен хранится только в текущей вкладке (<code>sessionStorage</code>).
+      </p>
+      <div id="login-error" class="alert alert-error alert--compact" role="alert" hidden></div>
+      <label for="login-email" class="field-label">Email</label>
+      <input id="login-email" type="email" class="single-input" autocomplete="username" required placeholder="user@pharma.example">
+      <label for="login-password" class="field-label">Пароль</label>
+      <input id="login-password" type="password" class="single-input" autocomplete="current-password" required placeholder="Введите пароль…">
+      <div class="modal-actions">
+        <button type="submit" id="login-submit-btn" class="primary-btn full-width">Войти</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Reviewer / Admin Catalog Management Drawer -->
+  <dialog id="catalog-dialog" class="drawer-dialog" aria-labelledby="catalog-dialog-title">
+    <div class="drawer-content">
+      <div class="drawer-head">
+        <h2 id="catalog-dialog-title">Управление брендами, ОХЛП и стоп-словами</h2>
+        <button type="button" id="catalog-close-btn" class="icon-btn icon-btn--sm" aria-label="Закрыть панель">×</button>
+      </div>
+
+      <div class="drawer-tabs" role="tablist" aria-label="Разделы каталога">
+        <button type="button" class="drawer-tab is-active" role="tab" data-catalog-tab="brands" aria-selected="true">Бренды</button>
+        <button type="button" class="drawer-tab" role="tab" data-catalog-tab="products" aria-selected="false">Препараты</button>
+        <button type="button" class="drawer-tab" role="tab" data-catalog-tab="ohlp" aria-selected="false">ОХЛП / ИМП</button>
+        <button type="button" class="drawer-tab" role="tab" data-catalog-tab="stopwords" aria-selected="false">Стоп-слова</button>
+      </div>
+
+      <div class="drawer-body">
+        <div id="catalog-status-alert" class="alert alert--compact" role="status" hidden></div>
+
+        <!-- Brands panel -->
+        <div id="catalog-panel-brands" role="tabpanel">
+          <p id="brand-admin-only-note" class="muted" hidden>
+            Создание новых брендов доступно только пользователям с ролью «Администратор».
+          </p>
+          <form id="create-brand-form" class="drawer-form">
+            <label for="new-brand-name" class="field-label">Название бренда</label>
+            <input id="new-brand-name" type="text" class="single-input" required placeholder="Например: КардиоМед">
+            <label for="new-brand-desc" class="field-label">Описание</label>
+            <input id="new-brand-desc" type="text" class="single-input" placeholder="Терапевтическое направление или портфель">
+            <button type="submit" class="primary-btn">Создать бренд</button>
+          </form>
+          <h3 class="section-title">Доступные бренды</h3>
+          <ul id="catalog-brands-list" class="drawer-list"></ul>
+        </div>
+
+        <!-- Products panel -->
+        <div id="catalog-panel-products" role="tabpanel" hidden>
+          <form id="create-product-form" class="drawer-form">
+            <label for="new-prod-brand" class="field-label">Бренд</label>
+            <select id="new-prod-brand" class="single-input" required></select>
+            <label for="new-prod-name" class="field-label">Название препарата</label>
+            <input id="new-prod-name" type="text" class="single-input" required placeholder="Например: КардиоМед Плюс">
+            <label for="new-prod-inn" class="field-label">МНН</label>
+            <input id="new-prod-inn" type="text" class="single-input" placeholder="Опционально">
+            <label for="new-prod-reg" class="field-label">Номер РУ</label>
+            <input id="new-prod-reg" type="text" class="single-input" placeholder="ЛП-№(000000)-(РГ-RU)">
+            <label for="new-prod-class" class="field-label">Категория</label>
+            <select id="new-prod-class" class="single-input">
+              <option value="OTC">Безрецептурный (OTC)</option>
+              <option value="RX">Рецептурный (Rx)</option>
+              <option value="BAD">БАД</option>
+              <option value="UNKNOWN">Не определена</option>
+            </select>
+            <label for="new-prod-stopwords" class="field-label">Стоп-слова бренда (по одному в строке или через запятую)</label>
+            <textarea id="new-prod-stopwords" class="text-input text-input--sm" rows="2" placeholder="чудо-средство&#10;панацея"></textarea>
+            <button type="submit" class="primary-btn">Создать препарат</button>
+          </form>
+          <h3 class="section-title">Препараты</h3>
+          <ul id="catalog-products-list" class="drawer-list"></ul>
+        </div>
+
+        <!-- OHLP upload panel -->
+        <div id="catalog-panel-ohlp" role="tabpanel" hidden>
+          <form id="upload-ohlp-form" class="drawer-form">
+            <label for="ohlp-product-select" class="field-label">Препарат</label>
+            <select id="ohlp-product-select" class="single-input" required></select>
+            <label for="ohlp-version-label" class="field-label">Метка версии ОХЛП</label>
+            <input id="ohlp-version-label" type="text" class="single-input" required placeholder="Например: ОХЛП-2026-v2">
+            <label for="ohlp-effective-date" class="field-label">Дата вступления в силу</label>
+            <input id="ohlp-effective-date" type="date" class="single-input">
+            <label for="ohlp-file-input" class="field-label">Файл ОХЛП (PDF, DOCX, TXT, MD)</label>
+            <input id="ohlp-file-input" type="file" accept=".pdf,.docx,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain" class="single-input">
+            <label for="ohlp-inline-text" class="field-label">Или вставьте текст ОХЛП вручную</label>
+            <textarea id="ohlp-inline-text" class="text-input text-input--sm" rows="4" placeholder="4.1 Показания к применению…"></textarea>
+            <label class="checkbox-label">
+              <input id="ohlp-activate" type="checkbox" checked>
+              <span>Сделать активной версией для проверок</span>
+            </label>
+            <button type="submit" class="primary-btn">Загрузить ОХЛП</button>
+          </form>
+        </div>
+
+        <!-- Stop-words panel -->
+        <div id="catalog-panel-stopwords" role="tabpanel" hidden>
+          <form id="stopwords-form" class="drawer-form">
+            <label for="stopwords-product-select" class="field-label">Препарат</label>
+            <select id="stopwords-product-select" class="single-input" required></select>
+            <label for="stopwords-textarea" class="field-label">Стоп-слова бренда (по одному в строке или через запятую)</label>
+            <textarea id="stopwords-textarea" class="text-input" rows="6" placeholder="гарантия излечения&#10;№1 в России"></textarea>
+            <button type="submit" id="stopwords-save-btn" class="primary-btn">Сохранить стоп-слова</button>
+          </form>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Optional Bearer Token Modal (local mode) -->
   <dialog id="token-dialog" class="modal-dialog" aria-labelledby="token-dialog-title">
     <form id="token-form" method="dialog" class="modal-content">
       <div class="modal-head">
