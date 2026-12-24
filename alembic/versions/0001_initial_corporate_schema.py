@@ -38,7 +38,6 @@ def upgrade() -> None:
         sa.Column("slug", sa.String(length=120), nullable=False),
         sa.Column("retention_days", sa.Integer(), nullable=False, server_default="30"),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
-        sa.UniqueConstraint("slug"),
     )
     op.create_index("ix_organizations_slug", "organizations", ["slug"], unique=True)
 
@@ -64,7 +63,6 @@ def upgrade() -> None:
         sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.true()),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
         sa.ForeignKeyConstraint(["org_id"], ["organizations.id"], ondelete="CASCADE"),
-        sa.UniqueConstraint("email"),
     )
     op.create_index("ix_users_org_id", "users", ["org_id"])
     op.create_index("ix_users_email", "users", ["email"], unique=True)

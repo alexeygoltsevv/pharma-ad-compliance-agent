@@ -378,3 +378,100 @@ async def test_rbac_mutations_and_audit_log(db_session: AsyncSession) -> None:
 
     # Sanity check remaining models imported cleanly
     assert CheckRun.__tablename__ == "check_runs"
+
+
+async def test_check_run_validates_ohlp_version_brand_scope_and_consistency(
+    db_session: AsyncSession,
+) -> None:
+    ids = await _seed_tenants(db_session)
+    admin_a = TenantScope(
+        org_id=ids["org_a"], user_id=ids["admin_a"], role="admin", allowed_brand_ids=None
+    )
+    author_a1 = TenantScope(
+        org_id=ids["org_a"],
+        user_id=ids["author_a1"],
+        role="author",
+        allowed_brand_ids=frozenset({ids["brand_a1"]}),
+    )
+
+    product_repo = ProductRepository(db_session)
+    prod_a1 = await product_repo.create(admin_a, brand_id=ids["brand_a1"], name="Drug A1")
+    prod_a2 = await product_repo.create(admin_a, brand_id=ids["brand_a2"], name="Drug A2")
+    version_a1 = await product_repo.create_ohlp_version(
+        admin_a, prod_a1.id, version_label="v1", raw_text="A1 OHLP"
+    )
+    version_a2 = await product_repo.create_ohlp_version(
+        admin_a, prod_a2.id, version_label="v1", raw_text="A2 OHLP"
+    )
+    await db_session.commit()
+
+    run_repo = CheckRunRepository(db_session)
+    # Brand-restricted author cannot link brand_a2's OHLP version (with or without product_id/brand_id)
+    with pytest.raises(PermissionError):
+        await run_repo.create(
+            author_a1,
+            source_kind="text",
+            creative_sha256="1" * 64,
+            is_compliant=True,
+            ohlp_version_id=version_a2.id,
+        )
+    with pytest.raises(PermissionError):
+        await run_repo.create(
+            author_a1,
+            source_kind="text",
+            creative_sha256="2" * 64,
+            is_compliant=True,
+            brand_id=ids["brand_a1"],
+            product_id=prod_a1.id,
+            ohlp_version_id=version_a2.id,
+        )
+    # Admin cannot create a cross-brand CheckRun mixing brand_a1 with brand_a2's OHLP version
+    with pytest.raises(ValueError, match="brand"):
+        await run_repo.create(
+            admin_a,
+            source_kind="text",
+            creative_sha256="3" * 64,
+            is_compliant=True,
+            brand_id=ids["brand_a1"],
+            ohlp_version_id=version_a2.id,
+        )
+    # Deriving brand_id from an allowed ohlp_version_id succeeds
+    derived = await run_repo.create(
+        author_a1,
+        source_kind="text",
+        creative_sha256="4" * 64,
+        is_compliant=True,
+        ohlp_version_id=version_a1.id,
+    )
+    assert derived.brand_id == ids["brand_a1"]
+
+
+async def test_knowledge_repo_denies_brand_restricted_reviewer_org_wide_entry(
+    db_session: AsyncSession,
+) -> None:
+    ids = await _seed_tenants(db_session)
+    scoped_reviewer = TenantScope(
+        org_id=ids["org_a"],
+        user_id=ids["reviewer_a"],
+        role="reviewer",
+        allowed_brand_ids=frozenset({ids["brand_a1"]}),
+    )
+    org_reviewer = TenantScope(
+        org_id=ids["org_a"],
+        user_id=ids["reviewer_a"],
+        role="reviewer",
+        allowed_brand_ids=None,
+    )
+    kb_repo = KnowledgeRepository(db_session)
+
+    with pytest.raises(PermissionError, match="assigned brand"):
+        await kb_repo.add_approved(scoped_reviewer, case_id="escalated-org-wide")
+
+    brand_scoped = await kb_repo.add_approved(
+        scoped_reviewer, case_id="scoped-brand-1", brand_id=ids["brand_a1"]
+    )
+    assert brand_scoped.brand_id == ids["brand_a1"]
+
+    org_wide = await kb_repo.add_approved(org_reviewer, case_id="legit-org-wide")
+    assert org_wide.brand_id is None
+    await db_session.commit()

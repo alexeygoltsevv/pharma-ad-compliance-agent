@@ -297,6 +297,8 @@ class KnowledgeRepository:
         require_min_role(scope.role, "reviewer", action="approve knowledge entries")
         if brand_id is not None:
             await _ensure_brand_in_org(self._session, scope, brand_id)
+        elif scope.allowed_brand_ids is not None:
+            raise PermissionError("Brand-restricted scope must specify an assigned brand")
         entry = KnowledgeEntry(
             scope="org",
             org_id=scope.org_id,
@@ -348,21 +350,33 @@ class CheckRunRepository:
             elif resolved_brand_id != product.brand_id:
                 raise ValueError("Product does not belong to the specified brand")
 
+        if ohlp_version_id is not None:
+            stmt = (
+                select(OhlpVersion, Product)
+                .join(Product, OhlpVersion.product_id == Product.id)
+                .where(
+                    OhlpVersion.id == ohlp_version_id,
+                    OhlpVersion.org_id == scope.org_id,
+                    Product.org_id == scope.org_id,
+                )
+            )
+            row = (await self._session.execute(stmt)).one_or_none()
+            if row is None:
+                raise LookupError("OHLP version not found in tenant scope")
+            version, version_product = row
+            if not check_brand_access(scope, version_product.brand_id):
+                raise PermissionError("Access to target brand is denied for this scope")
+            if product_id is not None and version.product_id != product_id:
+                raise ValueError("OHLP version does not belong to the specified product")
+            if resolved_brand_id is None:
+                resolved_brand_id = version_product.brand_id
+            elif resolved_brand_id != version_product.brand_id:
+                raise ValueError("OHLP version does not belong to the specified brand")
+
         if resolved_brand_id is not None:
             await _ensure_brand_in_org(self._session, scope, resolved_brand_id)
         elif scope.allowed_brand_ids is not None:
             raise PermissionError("Brand-restricted scope must specify an assigned brand")
-
-        if ohlp_version_id is not None:
-            stmt = select(OhlpVersion).where(
-                OhlpVersion.id == ohlp_version_id,
-                OhlpVersion.org_id == scope.org_id,
-            )
-            version = (await self._session.execute(stmt)).scalar_one_or_none()
-            if version is None:
-                raise LookupError("OHLP version not found in organization")
-            if product_id is not None and version.product_id != product_id:
-                raise ValueError("OHLP version does not belong to the specified product")
 
         run = CheckRun(
             org_id=scope.org_id,
