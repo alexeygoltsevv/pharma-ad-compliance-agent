@@ -509,8 +509,8 @@ async def test_health_login_me_and_token_validation(rbac_env: dict[str, Any]) ->
 
     health = client.get("/api/v1/health")
     assert health.status_code == 200
-    assert health.json()["auth_mode"] == "rbac"
-    assert health.json()["llm_auth_mode"] == "openai_compatible"
+    assert health.json()["auth_mode"] == "openai_compatible"
+    assert health.json()["api_auth_mode"] == "rbac"
 
     assert client.get("/api/v1/auth/me").status_code == 401
     assert client.get("/api/v1/presets").status_code == 401
@@ -1308,9 +1308,227 @@ def test_local_mode_disables_rbac_endpoints(monkeypatch: pytest.MonkeyPatch) -> 
     app = create_app(service=_StubService())  # type: ignore[arg-type]
     client = TestClient(app)
 
-    assert client.get("/api/v1/health").json()["auth_mode"] == "local"
+    assert client.get("/api/v1/health").json()["api_auth_mode"] == "local"
+    assert client.get("/api/v1/health").json()["auth_mode"] == "openai_compatible"
     assert client.post("/api/v1/auth/login", json={"email": "a@b.ru", "password": "pw"}).status_code == 404
     assert client.get("/api/v1/auth/me").status_code == 404
     assert client.get("/api/v1/brands").status_code == 404
     assert client.get("/api/v1/products").status_code == 404
     assert client.get("/api/v1/history").status_code == 404
+
+
+def test_passport_check_run_id_ignores_client_spoofed_metadata(
+    rbac_env: dict[str, Any],
+) -> None:
+    client: TestClient = rbac_env["client"]
+    ids: dict[str, UUID] = rbac_env["ids"]
+    tokens: dict[str, str] = rbac_env["tokens"]
+    hdr = _auth_header(tokens["reviewer_a"])
+
+    ohlp_resp = client.post(
+        f"/api/v1/products/{ids['prod_a1']}/ohlp",
+        headers=hdr,
+        data={"version_label": "AUTH-OHLP-v9", "text": "4.1 Показания\nБоль."},
+    )
+    assert ohlp_resp.status_code == 201
+
+    check_resp = client.post(
+        "/api/v1/check",
+        headers=hdr,
+        data={"mode": "text", "text": "Авторский текст", "product_id": str(ids["prod_a1"])},
+    )
+    assert check_resp.status_code == 200
+    run_id = check_resp.headers["x-check-run-id"]
+    expected_sha = hashlib.sha256("Авторский текст".encode()).hexdigest()
+
+    resp = client.post(
+        "/api/v1/reports/passport",
+        headers=hdr,
+        json={
+            "check_run_id": run_id,
+            "format": "html",
+            "org_name": "FORGED_ORG",
+            "brand_name": "FORGED_BRAND",
+            "product_name": "FORGED_PRODUCT",
+            "ohlp_version": "FORGED_OHLP",
+            "creative_sha256": "0" * 64,
+            "passport_id": "FORGED-ID",
+            "waiver_note": "Обоснованное исключение MLR.",
+        },
+    )
+    assert resp.status_code == 200
+    html = resp.text
+    for forged in (
+        "FORGED_ORG",
+        "FORGED_BRAND",
+        "FORGED_PRODUCT",
+        "FORGED_OHLP",
+        "0" * 64,
+        "FORGED-ID",
+    ):
+        assert forged not in html
+    assert "Фарма А" in html
+    assert "Бренд А1" in html
+    assert "ТераФарм" in html
+    assert "AUTH-OHLP-v9" in html
+    assert expected_sha in html
+    assert "Обоснованное исключение MLR." in html
+    assert "FORGED-ID" not in resp.headers["content-disposition"]
+
+
+async def test_short_lived_session_retriever_closes_session_before_llm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    from pharma_ad_compliance.auth import TenantScope
+    from pharma_ad_compliance.server import create_app
+
+    monkeypatch.setenv("PHARMA_AD_JWT_SECRET", _JWT_SECRET)
+    engine = create_db_engine(f"sqlite+aiosqlite:///{tmp_path / 'short_session.db'}")
+    await init_schema(engine)
+    raw_factory = create_session_factory(engine)
+    active_sessions = 0
+    max_active_during_llm = -1
+    observed_ohlp_count = 0
+
+    class _TrackingSessionFactory:
+        @asynccontextmanager
+        async def __call__(self) -> AsyncIterator[Any]:
+            nonlocal active_sessions
+            active_sessions += 1
+            try:
+                async with raw_factory() as session:
+                    yield session
+            finally:
+                active_sessions -= 1
+
+    tracking_factory = _TrackingSessionFactory()
+
+    class _SessionSpyService(_StubService):
+        async def check_text(
+            self,
+            text: str,
+            *,
+            include_rewrite: bool = True,
+            variants: int = 3,
+            user_feedback: list[str] | None = None,
+            on_progress: ProgressCallback | None = None,
+            product_context: ProductContext | None = None,
+            retriever: Any = None,
+            tenant_scope: TenantScope | None = None,
+        ) -> CheckResult:
+            nonlocal max_active_during_llm, observed_ohlp_count
+            max_active_during_llm = active_sessions
+            assert active_sessions == 0
+            assert retriever is not None
+            assert tenant_scope is not None
+            assert product_context is not None and product_context.product_id is not None
+            ctx = await retriever.retrieve(
+                scope=tenant_scope,
+                query_text=text,
+                product_id=UUID(product_context.product_id),
+            )
+            observed_ohlp_count = len(ctx.ohlp_sections)
+            # Session must already be closed immediately after retrieve() returns.
+            assert active_sessions == 0
+            return self.result
+
+    async def fake_embed(texts: list[str]) -> list[list[float]]:
+        return [[0.2] * 4 for _ in texts]
+
+    try:
+        async with raw_factory() as session:
+            org = Organization(name="Орг", slug="org-s")
+            session.add(org)
+            await session.flush()
+            brand = Brand(org_id=org.id, name="Бренд")
+            session.add(brand)
+            await session.flush()
+            prod = Product(org_id=org.id, brand_id=brand.id, name="Преп")
+            session.add(prod)
+            await session.flush()
+            user = User(org_id=org.id, email="u@s.ru", password_hash=hash_password("pw"))
+            session.add(user)
+            await session.flush()
+            session.add(Membership(user_id=user.id, org_id=org.id, brand_id=None, role="reviewer"))
+            await session.commit()
+            org_id, prod_id, user_id = org.id, prod.id, user.id
+
+        app = create_app(
+            service=_SessionSpyService(),  # type: ignore[arg-type]
+            auth_mode="rbac",
+            session_factory=tracking_factory,  # type: ignore[arg-type]
+            embed_fn=fake_embed,
+        )
+        client = TestClient(app)
+        hdr = _auth_header(create_access_token(user_id, org_id, "reviewer"))
+
+        r_ohlp = client.post(
+            f"/api/v1/products/{prod_id}/ohlp",
+            headers=hdr,
+            data={"version_label": "v1", "text": "4.1 Показания к применению\nСнижение боли."},
+        )
+        assert r_ohlp.status_code == 201
+
+        r_check = client.post(
+            "/api/v1/check",
+            headers=hdr,
+            data={"mode": "text", "text": "Снижение боли", "product_id": str(prod_id)},
+        )
+        assert r_check.status_code == 200
+        assert max_active_during_llm == 0
+        assert observed_ohlp_count == 1
+        assert active_sessions == 0
+    finally:
+        await engine.dispose()
+
+
+async def test_login_offloads_argon2_verification_with_dummy_hash(
+    rbac_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    import pharma_ad_compliance.server as server_mod
+
+    client: TestClient = rbac_env["client"]
+    to_thread_calls: list[tuple[Any, tuple[Any, ...]]] = []
+    real_to_thread = asyncio.to_thread
+
+    async def spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        to_thread_calls.append((func, args))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", spy_to_thread)
+
+    # Nonexistent account still runs verify_password off the event loop using the dummy hash.
+    r_missing = client.post(
+        "/api/v1/auth/login",
+        json={"email": "nobody@a.ru", "password": "SomePassword!"},
+    )
+    assert r_missing.status_code == 401
+    verify_calls = [args for fn, args in to_thread_calls if fn is server_mod.verify_password]
+    assert len(verify_calls) == 1
+    assert verify_calls[0][1] == server_mod._dummy_password_hash()
+
+    # Inactive account also runs verify_password off the event loop using the dummy hash.
+    r_inactive = client.post(
+        "/api/v1/auth/login",
+        json={"email": "inactive@a.ru", "password": "StrongPass123!"},
+    )
+    assert r_inactive.status_code == 401
+    verify_calls = [args for fn, args in to_thread_calls if fn is server_mod.verify_password]
+    assert len(verify_calls) == 2
+    assert verify_calls[1][1] == server_mod._dummy_password_hash()
+
+    # Valid account runs verify_password off the event loop with stored hash.
+    r_ok = client.post(
+        "/api/v1/auth/login",
+        json={"email": "admin@a.ru", "password": "StrongPass123!"},
+    )
+    assert r_ok.status_code == 200
+    verify_calls = [args for fn, args in to_thread_calls if fn is server_mod.verify_password]
+    assert len(verify_calls) == 3
+    assert verify_calls[2][1] != server_mod._dummy_password_hash()

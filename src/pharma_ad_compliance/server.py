@@ -12,8 +12,9 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 from uuid import UUID, uuid4
 
 import jwt
@@ -51,6 +52,7 @@ from .auth import (
     create_access_token,
     decode_access_token,
     has_min_role,
+    hash_password,
     verify_password,
 )
 from .db.models import (
@@ -75,7 +77,7 @@ from .db.repositories import (
 from .db.session import create_db_engine, create_session_factory, get_database_url
 from .rag.embeddings import embed_texts
 from .rag.ohlp_parser import parse_ohlp_sections
-from .rag.retriever import EmbedFn, HybridRetriever
+from .rag.retriever import EmbedFn, HybridRetriever, RetrievedContext
 from .renderers.export import (
     format_html_report,
     format_markdown_report,
@@ -92,6 +94,7 @@ from .schemas import (
     PipelineEvent,
     ProductContext,
     ProgressCallback,
+    RuleId,
     Severity,
 )
 from .service import CheckResult, ComplianceService, DemoPreset, HealthStatus
@@ -120,9 +123,9 @@ PassportFormat = Literal["pdf", "html"]
 
 
 class HealthResponse(HealthStatus):
-    """Server health payload exposing API auth mode (`rbac`|`local`) and LLM auth mode."""
+    """Server health payload preserving LLM `auth_mode` and exposing `api_auth_mode`."""
 
-    llm_auth_mode: str
+    api_auth_mode: AuthMode
 
 
 class LoginRequest(BaseModel):
@@ -300,6 +303,44 @@ class _PreparedProductContext:
 
 class _RequestBodyTooLargeError(Exception):
     """Raised by `_ApiGuardMiddleware` when an incoming stream exceeds the body cap."""
+
+
+class _ShortLivedSessionRetriever:
+    """Adapter that opens a DB session strictly for `HybridRetriever.retrieve()`."""
+
+    def __init__(
+        self,
+        session_factory: async_sessionmaker[AsyncSession],
+        embed_fn: EmbedFn,
+    ) -> None:
+        self._session_factory = session_factory
+        self._embed_fn = embed_fn
+
+    async def retrieve(
+        self,
+        *,
+        scope: TenantScope,
+        query_text: str,
+        product_id: UUID | None,
+        rule_id: RuleId | None = None,
+        top_k_ohlp: int = 4,
+        top_k_cases: int = 3,
+    ) -> RetrievedContext:
+        async with self._session_factory() as session:
+            return await HybridRetriever(session, embed_fn=self._embed_fn).retrieve(
+                scope=scope,
+                query_text=query_text,
+                product_id=product_id,
+                rule_id=rule_id,
+                top_k_ohlp=top_k_ohlp,
+                top_k_cases=top_k_cases,
+            )
+
+
+@lru_cache(maxsize=1)
+def _dummy_password_hash() -> str:
+    """Lazily computed Argon2id hash to equalize login work for missing/inactive accounts."""
+    return hash_password("__pharma_ad_timing_equalizer__")
 
 
 def _resolve_auth_mode(
@@ -1292,6 +1333,42 @@ def create_app(
             return [Depends(_require_rbac_context)]
         return [Depends(_require_bearer_token)]
 
+    async def _persist_check_run(
+        auth_ctx: _AuthContext,
+        prepared: _PreparedProductContext,
+        *,
+        source_kind: str,
+        creative_sha256: str,
+        is_compliant: bool,
+        critical_count: int,
+        report_json: dict[str, Any],
+        audit_action: str,
+        audit_details: dict[str, Any],
+    ) -> CheckRun:
+        async with _get_session_factory()() as save_session:
+            expires_at = datetime.now(UTC) + timedelta(days=auth_ctx.retention_days)
+            run = await CheckRunRepository(save_session).create(
+                auth_ctx.scope,
+                source_kind=source_kind,
+                creative_sha256=creative_sha256,
+                is_compliant=is_compliant,
+                critical_count=critical_count,
+                report_json=report_json,
+                brand_id=prepared.brand_id,
+                product_id=prepared.product_id,
+                ohlp_version_id=prepared.ohlp_version_id,
+                raw_expires_at=expires_at,
+            )
+            await AuditRepository(save_session).record(
+                auth_ctx.scope,
+                action=audit_action,
+                resource_type="check_run",
+                resource_id=str(run.id),
+                details=audit_details,
+            )
+            await save_session.commit()
+            return run
+
     application = FastAPI(
         title="Pharma Ad Compliance API",
         version=__version__,
@@ -1308,9 +1385,9 @@ def create_app(
             version=base.version,
             model=base.model,
             fast_model=base.fast_model,
-            auth_mode=resolved_auth_mode,
+            auth_mode=base.auth_mode,
             approved_reports_count=base.approved_reports_count,
-            llm_auth_mode=base.auth_mode,
+            api_auth_mode=resolved_auth_mode,
         )
 
     @application.post("/api/v1/auth/login", response_model=LoginResponse)
@@ -1320,7 +1397,15 @@ def create_app(
         async with _get_session_factory()() as session:
             stmt = select(User).where(func.lower(User.email) == normalized_email)
             user = (await session.execute(stmt)).scalar_one_or_none()
-            if user is None or not user.is_active or not verify_password(payload.password, user.password_hash):
+            target_hash = (
+                user.password_hash
+                if user is not None and user.is_active
+                else _dummy_password_hash()
+            )
+            password_ok = await asyncio.to_thread(
+                verify_password, payload.password, target_hash
+            )
+            if user is None or not user.is_active or not password_ok:
                 raise _unauthorized("Неверный email или пароль.")
             org = await session.get(Organization, user.org_id)
             if org is None:
@@ -1700,43 +1785,35 @@ def create_app(
 
         try:
             if auth_ctx is not None and prepared is not None:
-                async with _get_session_factory()() as rag_session:
-                    retriever = HybridRetriever(rag_session, embed_fn=active_embed_fn)
-                    result = await _dispatch_check(
-                        svc,
-                        params,
-                        product_context=prepared.product_context,
-                        retriever=retriever,
-                        tenant_scope=auth_ctx.scope,
-                    )
-                async with _get_session_factory()() as save_session:
-                    expires_at = datetime.now(UTC) + timedelta(days=auth_ctx.retention_days)
-                    run = await CheckRunRepository(save_session).create(
-                        auth_ctx.scope,
-                        source_kind=params.mode,
-                        creative_sha256=_compute_check_sha256(params, result.report),
-                        is_compliant=result.report.is_compliant,
-                        critical_count=len(result.report.by_severity(Severity.CRITICAL)),
-                        report_json=result.report.model_dump(mode="json"),
-                        brand_id=prepared.brand_id,
-                        product_id=prepared.product_id,
-                        ohlp_version_id=prepared.ohlp_version_id,
-                        raw_expires_at=expires_at,
-                    )
-                    await AuditRepository(save_session).record(
-                        auth_ctx.scope,
-                        action="check.run",
-                        resource_type="check_run",
-                        resource_id=str(run.id),
-                        details={
-                            "source_kind": params.mode,
-                            "product_id": str(prepared.product_id) if prepared.product_id else None,
-                            "is_compliant": result.report.is_compliant,
-                            "critical_count": run.critical_count,
-                        },
-                    )
-                    await save_session.commit()
-                    response.headers["X-Check-Run-Id"] = str(run.id)
+                retriever = cast(
+                    HybridRetriever,
+                    _ShortLivedSessionRetriever(_get_session_factory(), active_embed_fn),
+                )
+                result = await _dispatch_check(
+                    svc,
+                    params,
+                    product_context=prepared.product_context,
+                    retriever=retriever,
+                    tenant_scope=auth_ctx.scope,
+                )
+                critical_count = len(result.report.by_severity(Severity.CRITICAL))
+                run = await _persist_check_run(
+                    auth_ctx,
+                    prepared,
+                    source_kind=params.mode,
+                    creative_sha256=_compute_check_sha256(params, result.report),
+                    is_compliant=result.report.is_compliant,
+                    critical_count=critical_count,
+                    report_json=result.report.model_dump(mode="json"),
+                    audit_action="check.run",
+                    audit_details={
+                        "source_kind": params.mode,
+                        "product_id": str(prepared.product_id) if prepared.product_id else None,
+                        "is_compliant": result.report.is_compliant,
+                        "critical_count": critical_count,
+                    },
+                )
+                response.headers["X-Check-Run-Id"] = str(run.id)
                 return result
             return await _dispatch_check(svc, params)
         except Exception as exc:  # noqa: BLE001 — mapped via _map_exception
@@ -1783,43 +1860,35 @@ def create_app(
 
         async def _run_stream(cb: ProgressCallback) -> CheckResult:
             if auth_ctx is not None and prepared is not None:
-                async with _get_session_factory()() as rag_session:
-                    retriever = HybridRetriever(rag_session, embed_fn=active_embed_fn)
-                    result = await _dispatch_check(
-                        svc,
-                        params,
-                        on_progress=cb,
-                        product_context=prepared.product_context,
-                        retriever=retriever,
-                        tenant_scope=auth_ctx.scope,
-                    )
-                async with _get_session_factory()() as save_session:
-                    expires_at = datetime.now(UTC) + timedelta(days=auth_ctx.retention_days)
-                    run = await CheckRunRepository(save_session).create(
-                        auth_ctx.scope,
-                        source_kind=params.mode,
-                        creative_sha256=_compute_check_sha256(params, result.report),
-                        is_compliant=result.report.is_compliant,
-                        critical_count=len(result.report.by_severity(Severity.CRITICAL)),
-                        report_json=result.report.model_dump(mode="json"),
-                        brand_id=prepared.brand_id,
-                        product_id=prepared.product_id,
-                        ohlp_version_id=prepared.ohlp_version_id,
-                        raw_expires_at=expires_at,
-                    )
-                    await AuditRepository(save_session).record(
-                        auth_ctx.scope,
-                        action="check.run",
-                        resource_type="check_run",
-                        resource_id=str(run.id),
-                        details={
-                            "source_kind": params.mode,
-                            "product_id": str(prepared.product_id) if prepared.product_id else None,
-                            "is_compliant": result.report.is_compliant,
-                            "critical_count": run.critical_count,
-                        },
-                    )
-                    await save_session.commit()
+                retriever = cast(
+                    HybridRetriever,
+                    _ShortLivedSessionRetriever(_get_session_factory(), active_embed_fn),
+                )
+                result = await _dispatch_check(
+                    svc,
+                    params,
+                    on_progress=cb,
+                    product_context=prepared.product_context,
+                    retriever=retriever,
+                    tenant_scope=auth_ctx.scope,
+                )
+                critical_count = len(result.report.by_severity(Severity.CRITICAL))
+                await _persist_check_run(
+                    auth_ctx,
+                    prepared,
+                    source_kind=params.mode,
+                    creative_sha256=_compute_check_sha256(params, result.report),
+                    is_compliant=result.report.is_compliant,
+                    critical_count=critical_count,
+                    report_json=result.report.model_dump(mode="json"),
+                    audit_action="check.run",
+                    audit_details={
+                        "source_kind": params.mode,
+                        "product_id": str(prepared.product_id) if prepared.product_id else None,
+                        "is_compliant": result.report.is_compliant,
+                        "critical_count": critical_count,
+                    },
+                )
                 return result
             return await _dispatch_check(svc, params, on_progress=cb)
 
@@ -1932,34 +2001,23 @@ def create_app(
                 **batch_kwargs,
             )
             if auth_ctx is not None and prepared is not None:
-                async with _get_session_factory()() as save_session:
-                    expires_at = datetime.now(UTC) + timedelta(days=auth_ctx.retention_days)
-                    run = await CheckRunRepository(save_session).create(
-                        auth_ctx.scope,
-                        source_kind="batch",
-                        creative_sha256=_compute_batch_sha256(items),
-                        is_compliant=batch_report.is_compliant,
-                        critical_count=batch_report.total_critical,
-                        report_json=batch_report.model_dump(mode="json"),
-                        brand_id=prepared.brand_id,
-                        product_id=prepared.product_id,
-                        ohlp_version_id=prepared.ohlp_version_id,
-                        raw_expires_at=expires_at,
-                    )
-                    await AuditRepository(save_session).record(
-                        auth_ctx.scope,
-                        action="check.batch",
-                        resource_type="check_run",
-                        resource_id=str(run.id),
-                        details={
-                            "files_count": len(items),
-                            "product_id": str(prepared.product_id) if prepared.product_id else None,
-                            "is_compliant": batch_report.is_compliant,
-                            "critical_count": batch_report.total_critical,
-                        },
-                    )
-                    await save_session.commit()
-                    response.headers["X-Check-Run-Id"] = str(run.id)
+                run = await _persist_check_run(
+                    auth_ctx,
+                    prepared,
+                    source_kind="batch",
+                    creative_sha256=_compute_batch_sha256(items),
+                    is_compliant=batch_report.is_compliant,
+                    critical_count=batch_report.total_critical,
+                    report_json=batch_report.model_dump(mode="json"),
+                    audit_action="check.batch",
+                    audit_details={
+                        "files_count": len(items),
+                        "product_id": str(prepared.product_id) if prepared.product_id else None,
+                        "is_compliant": batch_report.is_compliant,
+                        "critical_count": batch_report.total_critical,
+                    },
+                )
+                response.headers["X-Check-Run-Id"] = str(run.id)
             return batch_report
         except Exception as exc:  # noqa: BLE001 — mapped via _map_exception
             status_code, detail = _map_exception(exc)
@@ -2105,6 +2163,7 @@ def create_app(
         ohlp_version = payload.ohlp_version
         creative_sha256 = payload.creative_sha256
         waiver_note = payload.waiver_note
+        authoritative_passport_id: str | None = None
 
         if payload.check_run_id is not None:
             if auth_ctx is None:
@@ -2120,18 +2179,25 @@ def create_app(
                     target_report = BatchComplianceReport.model_validate(run.report_json)
                 else:
                     target_report = ComplianceReport.model_validate(run.report_json)
-                org_name = org_name or auth_ctx.org_name
-                creative_sha256 = creative_sha256 or run.creative_sha256
-                waiver_note = waiver_note if waiver_note is not None else run.waiver_note
-                if brand_name is None and run.brand_id is not None:
+                # Populate authoritative stamps strictly from DB; ignore spoofed client metadata.
+                org_name = auth_ctx.org_name
+                creative_sha256 = run.creative_sha256
+                brand_name = None
+                product_name = None
+                ohlp_version = None
+                authoritative_passport_id = (
+                    f"PP-{run.created_at:%Y%m%d}-{str(run.id).split('-', 1)[0].upper()}"
+                )
+                waiver_note = payload.waiver_note if payload.waiver_note is not None else run.waiver_note
+                if run.brand_id is not None:
                     brand = await BrandRepository(session).get(auth_ctx.scope, run.brand_id)
                     if brand is not None:
                         brand_name = brand.name
-                if product_name is None and run.product_id is not None:
+                if run.product_id is not None:
                     product = await ProductRepository(session).get(auth_ctx.scope, run.product_id)
                     if product is not None:
                         product_name = product.name
-                if ohlp_version is None and run.ohlp_version_id is not None:
+                if run.ohlp_version_id is not None:
                     v_stmt = select(OhlpVersion.version_label).where(
                         OhlpVersion.id == run.ohlp_version_id,
                         OhlpVersion.org_id == auth_ctx.org_id,
@@ -2146,9 +2212,13 @@ def create_app(
 
         now = datetime.now(UTC)
         resolved_passport_id = (
-            payload.passport_id.strip()
-            if payload.passport_id and payload.passport_id.strip()
-            else f"PP-{now:%Y%m%d}-{uuid4().hex[:8].upper()}"
+            authoritative_passport_id
+            if authoritative_passport_id is not None
+            else (
+                payload.passport_id.strip()
+                if payload.passport_id and payload.passport_id.strip()
+                else f"PP-{now:%Y%m%d}-{uuid4().hex[:8].upper()}"
+            )
         )
         safe_id = _sanitize_filename_token(resolved_passport_id)
         resolved_org_name = (

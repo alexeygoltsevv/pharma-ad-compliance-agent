@@ -296,9 +296,9 @@ def test_health_and_presets_endpoints() -> None:
         "version": "0.1.0",
         "model": "gemini-2.5-pro",
         "fast_model": "gemini-2.5-flash",
-        "auth_mode": "local",
+        "auth_mode": "api_key",
         "approved_reports_count": 3,
-        "llm_auth_mode": "api_key",
+        "api_auth_mode": "local",
     }
 
     presets_resp = client.get("/api/v1/presets")
