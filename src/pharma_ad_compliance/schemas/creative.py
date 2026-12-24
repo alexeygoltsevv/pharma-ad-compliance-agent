@@ -55,10 +55,70 @@ class PdfCreative(BaseModel):
     creative_id: str | None = None
 
 
+class DocxCreative(BaseModel):
+    """DOCX input — пресс-релизы, тексты статей, скрипты визитов, брифы."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["docx"] = "docx"
+    docx_path: Path
+    creative_id: str | None = None
+
+
+class PptxCreative(BaseModel):
+    """PPTX input — презентации, слайды detailing, выступления на конгрессах."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["pptx"] = "pptx"
+    pptx_path: Path
+    creative_id: str | None = None
+
+
+class BatchImageCreative(BaseModel):
+    """Batch banner input — набор изображений рекламной кампании."""
+
+    model_config = ConfigDict(frozen=True)
+
+    kind: Literal["batch_images"] = "batch_images"
+    image_paths: tuple[Path, ...] = Field(..., min_length=1)
+    creative_id: str | None = None
+
+
 Creative = Annotated[
-    TextCreative | ImageCreative | UrlCreative | PdfCreative,
+    TextCreative
+    | ImageCreative
+    | UrlCreative
+    | PdfCreative
+    | DocxCreative
+    | PptxCreative
+    | BatchImageCreative,
     Field(discriminator="kind"),
 ]
+
+
+class OhlpSection(BaseModel):
+    """Single parsed (and optionally chunked) section of an ОХЛП / ИМП document."""
+
+    model_config = ConfigDict(frozen=True)
+
+    code: str
+    title: str
+    content: str
+
+
+class ProductContext(BaseModel):
+    """Approved product metadata, ОХЛП/ИМП sections, and brand stopwords for MLR checks."""
+
+    model_config = ConfigDict(frozen=True)
+
+    product_id: str | None = None
+    name: str
+    inn: str | None = None
+    drug_class: DrugClass = DrugClass.UNKNOWN
+    ohlp_version_label: str | None = None
+    ohlp_sections: tuple[OhlpSection, ...] = ()
+    stopwords: tuple[str, ...] = ()
 
 
 class OcrBox(BaseModel):
@@ -79,7 +139,7 @@ class ParsedCreative(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    source_kind: Literal["text", "image", "url", "pdf"]
+    source_kind: Literal["text", "image", "url", "pdf", "docx", "pptx"]
     extracted_text: str
     creative_id: str | None = None
     metadata: dict[str, str] = Field(default_factory=dict)

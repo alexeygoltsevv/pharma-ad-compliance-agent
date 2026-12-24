@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .creative import DrugClass
+from .creative import DrugClass, OcrBox
 
 # Three editorial framings the multi-variant rewriter targets. Each frame keeps
 # the same compliance constraints but rearranges the message so reviewers can
@@ -53,6 +53,12 @@ class RuleId(str, Enum):
     ART24_P4_DOCTOR_RECOMMENDATION = "ART24_P4_DOCTOR_RECOMMENDATION"  # ложная экспертная рекомендация (врач/фармацевт/актёр в халате) — собирательный чекер на стыке ч. 1 п. 4 и ст. 5 ФЗ-38; буквальный п. 4 («ссылка на факт исследований при госрегистрации») вынесен в ART24_OTHER
     ART24_P5_MANDATORY_DISCLAIMER = "ART24_P5_MANDATORY_DISCLAIMER"    # ч. 7 — обязательное предупреждение «Имеются противопоказания, проконсультируйтесь со специалистом»
     ART24_OTHER = "ART24_OTHER"                                  # подпункты ч. 1, не покрытые отдельными чекерами: п. 3 (благодарность), п. 4 (ссылка на исследования при регистрации), п. 5 (навязывание диагноза), п. 6 (необходимость у здорового), п. 7 (ненужность врача), п. 9 (БАД ↔ ЛС), п. 10 (безопасность через «естественное происхождение»)
+    OHLP_MISMATCH = "OHLP_MISMATCH"                              # несоответствие утверждений креатива ОХЛП / ИМП (ГРЛС)
+    BRAND_STOPWORD = "BRAND_STOPWORD"                            # запрещённые стоп-слова / формулировки бренда (MLR)
+    ART5_COMPARISON = "ART5_COMPARISON"                          # ст. 5 ч. 2 п. 1, ч. 3 п. 1 — некорректное сравнение / превосходная степень без доказательства
+    ART25_BAD = "ART25_BAD"                                      # ст. 25 ФЗ-38 — требования к рекламе БАД
+    ART18_1_ERIR = "ART18_1_ERIR"                                # ст. 18.1 ФЗ-38 — маркировка рекламы и токен ЕРИР (erid)
+    ART24_DISCLAIMER_AREA = "ART24_DISCLAIMER_AREA"              # ст. 24 ч. 7 — недостаточная площадь / контраст предупреждения на баннере
 
 
 class CaseRef(BaseModel):
@@ -183,6 +189,19 @@ class RewriteVariant(BaseModel):
     quality_score: RewriteScore | None = None
 
 
+class BannerGeometryMetrics(BaseModel):
+    """Geometric and contrast measurements for the mandatory disclaimer on a banner."""
+
+    model_config = ConfigDict(frozen=True)
+
+    disclaimer_found: bool
+    disclaimer_area_pct: float = Field(..., ge=0.0, le=100.0)
+    required_area_pct: float = Field(..., ge=0.0, le=100.0)
+    min_contrast_ratio: float | None = Field(default=None, ge=1.0)
+    passed: bool
+    disclaimer_boxes: tuple[OcrBox, ...] = ()
+
+
 class ComplianceReport(BaseModel):
     model_config = ConfigDict()
 
@@ -212,6 +231,7 @@ class ComplianceReport(BaseModel):
     # Separate from `metadata` (which is str→str, carried from the parser) so we
     # can store lists/structured info without breaking the parser's contract.
     diagnostics: dict[str, Any] = Field(default_factory=dict)
+    banner_geometry: BannerGeometryMetrics | None = None
     generated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     @model_validator(mode="after")
@@ -246,3 +266,43 @@ class ComplianceReport(BaseModel):
 
     def by_severity(self, severity: Severity) -> list[Violation]:
         return [v for v in self.violations if v.severity == severity]
+
+
+class BatchItemReport(BaseModel):
+    """Per-banner outcome inside a batch creative check."""
+
+    model_config = ConfigDict(frozen=True)
+
+    filename: str
+    image_size: tuple[int, int] | None = None
+    report: ComplianceReport | None = None
+    error: str | None = None
+
+
+class BatchComplianceReport(BaseModel):
+    """Aggregated result of checking a batch of banner creatives."""
+
+    model_config = ConfigDict()
+
+    batch_id: str | None = None
+    items: tuple[BatchItemReport, ...]
+    generated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    @property
+    def is_compliant(self) -> bool:
+        return all(
+            item.error is None and item.report is not None and item.report.is_compliant
+            for item in self.items
+        )
+
+    @property
+    def total_critical(self) -> int:
+        return sum(
+            len(item.report.by_severity(Severity.CRITICAL))
+            for item in self.items
+            if item.report is not None
+        )
+
+    @property
+    def failed_items(self) -> int:
+        return sum(1 for item in self.items if item.error is not None)

@@ -6,12 +6,22 @@ import pytest
 from pydantic import TypeAdapter, ValidationError
 
 from pharma_ad_compliance.schemas import (
+    BannerGeometryMetrics,
+    BatchComplianceReport,
+    BatchImageCreative,
+    BatchItemReport,
     CaseRef,
     ComplianceReport,
     Creative,
+    DocxCreative,
     DrugClass,
     ImageCreative,
+    OcrBox,
+    OhlpSection,
+    ParsedCreative,
     PdfCreative,
+    PptxCreative,
+    ProductContext,
     RewriteScore,
     RewriteVariant,
     RuleId,
@@ -470,3 +480,149 @@ def test_compliance_report_rewrite_variants_roundtrip():
     assert restored.rewrite_variants[0].quality_score is not None
     assert restored.rewrite_variants[0].quality_score.total == 75
     assert restored.rewritten_text == "x"
+
+
+# ─── Release 1 expanded creatives, product context, rules, batch/banner ──────
+
+
+def test_new_creative_kinds_dispatch_correctly():
+    docx_c = CreativeAdapter.validate_python({"kind": "docx", "docx_path": "/tmp/a.docx"})
+    pptx_c = CreativeAdapter.validate_python({"kind": "pptx", "pptx_path": "/tmp/b.pptx"})
+    batch_c = CreativeAdapter.validate_python(
+        {"kind": "batch_images", "image_paths": ["/tmp/1.png", "/tmp/2.png"]}
+    )
+
+    assert isinstance(docx_c, DocxCreative) and docx_c.docx_path == Path("/tmp/a.docx")
+    assert isinstance(pptx_c, PptxCreative) and pptx_c.pptx_path == Path("/tmp/b.pptx")
+    assert isinstance(batch_c, BatchImageCreative)
+    assert batch_c.image_paths == (Path("/tmp/1.png"), Path("/tmp/2.png"))
+
+
+def test_batch_image_creative_rejects_empty_paths():
+    with pytest.raises(ValidationError):
+        BatchImageCreative(image_paths=())
+
+
+def test_parsed_creative_accepts_docx_and_pptx_source_kinds():
+    assert ParsedCreative(source_kind="docx", extracted_text="ok").source_kind == "docx"
+    assert ParsedCreative(source_kind="pptx", extracted_text="ok").source_kind == "pptx"
+
+
+def test_product_context_and_ohlp_section_identity_and_roundtrip():
+    from pharma_ad_compliance.rag.ohlp_parser import OhlpSection as RagOhlpSection
+
+    assert OhlpSection is RagOhlpSection
+    sec = OhlpSection(code="4.1", title="Показания", content="Симптоматическая терапия")
+    ctx = ProductContext(
+        product_id="prod-1",
+        name="ТестФарм",
+        inn="ибупрофен",
+        drug_class=DrugClass.OTC,
+        ohlp_version_label="2026-01",
+        ohlp_sections=(sec,),
+        stopwords=("панацея", "100% гарантия"),
+    )
+    restored = ProductContext.model_validate_json(ctx.model_dump_json())
+    assert restored == ctx
+    assert hash(ctx) == hash(restored)
+    with pytest.raises(ValidationError):
+        ctx.name = "other"  # type: ignore[misc]
+
+
+def test_expanded_rule_ids_present():
+    expected = {
+        "OHLP_MISMATCH",
+        "BRAND_STOPWORD",
+        "ART5_COMPARISON",
+        "ART25_BAD",
+        "ART18_1_ERIR",
+        "ART24_DISCLAIMER_AREA",
+    }
+    assert expected.issubset({r.value for r in RuleId})
+
+
+def test_banner_geometry_metrics_validation_and_report_default():
+    box = OcrBox(text="Имеются противопоказания", x1=0, y1=90, x2=100, y2=100, confidence=0.98)
+    metrics = BannerGeometryMetrics(
+        disclaimer_found=True,
+        disclaimer_area_pct=6.5,
+        required_area_pct=5.0,
+        min_contrast_ratio=4.8,
+        passed=True,
+        disclaimer_boxes=(box,),
+    )
+    report = ComplianceReport(
+        source_kind="image",
+        drug_class=DrugClass.OTC,
+        extracted_text="текст",
+        banner_geometry=metrics,
+    )
+    restored = ComplianceReport.model_validate_json(report.model_dump_json())
+    assert restored.banner_geometry == metrics
+    assert (
+        ComplianceReport(source_kind="text", drug_class=DrugClass.OTC, extracted_text="x")
+        .banner_geometry
+        is None
+    )
+    with pytest.raises(ValidationError):
+        BannerGeometryMetrics(
+            disclaimer_found=True,
+            disclaimer_area_pct=120.0,
+            required_area_pct=5.0,
+            passed=True,
+        )
+    with pytest.raises(ValidationError):
+        BannerGeometryMetrics(
+            disclaimer_found=True,
+            disclaimer_area_pct=6.0,
+            required_area_pct=5.0,
+            min_contrast_ratio=0.5,
+            passed=False,
+        )
+
+
+def test_batch_compliance_report_rollups():
+    ok_report = ComplianceReport(
+        source_kind="image",
+        drug_class=DrugClass.OTC,
+        extracted_text="ok",
+    )
+    bad_report = ComplianceReport(
+        source_kind="image",
+        drug_class=DrugClass.OTC,
+        extracted_text="bad",
+        violations=[
+            Violation(
+                rule_id=RuleId.ART24_DISCLAIMER_AREA,
+                severity=Severity.CRITICAL,
+                explanation="Дисклеймер меньше 5% площади",
+            ),
+            Violation(
+                rule_id=RuleId.ART18_1_ERIR,
+                severity=Severity.WARNING,
+                explanation="Нет erid",
+            ),
+        ],
+    )
+    all_ok = BatchComplianceReport(
+        batch_id="b-ok",
+        items=(BatchItemReport(filename="1.png", image_size=(300, 250), report=ok_report),),
+    )
+    assert all_ok.is_compliant is True
+    assert all_ok.total_critical == 0
+    assert all_ok.failed_items == 0
+
+    mixed = BatchComplianceReport(
+        batch_id="b-mixed",
+        items=(
+            BatchItemReport(filename="1.png", image_size=(300, 250), report=ok_report),
+            BatchItemReport(filename="2.png", image_size=(728, 90), report=bad_report),
+            BatchItemReport(filename="3.png", error="Не удалось прочитать изображение"),
+        ),
+    )
+    assert mixed.is_compliant is False
+    assert mixed.total_critical == 1
+    assert mixed.failed_items == 1
+    restored = BatchComplianceReport.model_validate_json(mixed.model_dump_json())
+    assert restored.batch_id == "b-mixed"
+    assert len(restored.items) == 3

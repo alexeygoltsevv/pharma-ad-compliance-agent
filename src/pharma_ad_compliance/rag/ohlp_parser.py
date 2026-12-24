@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from typing import Final
 
-from pydantic import BaseModel, ConfigDict
+from ..schemas.creative import OhlpSection
 
 # Canonical unnumbered ИМП prose headings mapped to EAEU/RF ОХЛП section codes.
 # Ordered longest-first so more specific phrases match before prefixes.
@@ -51,16 +51,6 @@ _NUMERIC_SUBSECTION_RE: Final = re.compile(
 _NUMERIC_TOP_RE: Final = re.compile(r"^([1-6])\.\s+(.+)$")
 _SENTENCE_BOUNDARY_RE: Final = re.compile(r"[.!?;]\s+")
 _WHITESPACE_RE: Final = re.compile(r"\s+")
-
-
-class OhlpSection(BaseModel):
-    """Single parsed (and optionally chunked) section of an ОХЛП / ИМП document."""
-
-    model_config = ConfigDict(frozen=True)
-
-    code: str
-    title: str
-    content: str
 
 
 def _normalize_heading_key(text: str) -> str:

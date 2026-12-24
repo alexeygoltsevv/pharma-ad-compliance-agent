@@ -24,6 +24,12 @@ RULE_LABELS: dict[str, str] = {
     "ART24_P4_DOCTOR_RECOMMENDATION": "Псевдо-рекомендация врача / фармацевта",
     "ART24_P5_MANDATORY_DISCLAIMER": "Отсутствует обязательное предупреждение",
     "ART24_OTHER": "Прочие нарушения ст. 24",
+    "OHLP_MISMATCH": "Расхождение с ОХЛП / ИМП",
+    "BRAND_STOPWORD": "Запрещённое стоп-слово бренда",
+    "ART5_COMPARISON": "Некорректное сравнение / превосходство",
+    "ART25_BAD": "Нарушение требований к рекламе БАД",
+    "ART18_1_ERIR": "Отсутствует маркировка рекламы / ЕРИР",
+    "ART24_DISCLAIMER_AREA": "Недостаточная площадь / контраст предупреждения",
 }
 
 RULE_ARTICLE_REFS: dict[str, str] = {
@@ -33,6 +39,12 @@ RULE_ARTICLE_REFS: dict[str, str] = {
     "ART24_P4_DOCTOR_RECOMMENDATION": "ст. 24 ч. 1 п. 4",
     "ART24_P5_MANDATORY_DISCLAIMER": "ст. 24 ч. 7",
     "ART24_OTHER": "ст. 24 (различные подпункты)",
+    "OHLP_MISMATCH": "ст. 24 ч. 6 (ОХЛП / ИМП)",
+    "BRAND_STOPWORD": "редполитика бренда (MLR)",
+    "ART5_COMPARISON": "ст. 5 ч. 2 п. 1, ч. 3 п. 1",
+    "ART25_BAD": "ст. 25 ч. 1",
+    "ART18_1_ERIR": "ст. 18.1",
+    "ART24_DISCLAIMER_AREA": "ст. 24 ч. 7 (площадь ≥ 5%)",
 }
 
 SEVERITY_LABELS: dict[Severity, tuple[str, str]] = {
