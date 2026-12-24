@@ -16,7 +16,6 @@ from pharma_ad_compliance.renderers import (
     format_precedents_line,
     format_severity_badge,
     format_table_rows,
-    format_telegram_chunks,
     render_violations_table_html,
     score_badge,
     severity_emoji,
@@ -382,5 +381,6 @@ def test_renderer_module_exports_cleanly():
     assert callable(format_markdown_report)
     assert callable(format_html_report)
     assert callable(format_plain_text_report)
-    assert callable(format_telegram_chunks)
+    assert not hasattr(r, "format_telegram_chunks")
+    assert not hasattr(exp, "format_telegram_chunks")
     assert r.format_markdown_report is exp.format_markdown_report

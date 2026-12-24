@@ -1,4 +1,4 @@
-"""Shared async ComplianceService facade for Web UI, CLI, and Telegram bot."""
+"""Shared async ComplianceService facade for Web UI and CLI."""
 from __future__ import annotations
 
 import re

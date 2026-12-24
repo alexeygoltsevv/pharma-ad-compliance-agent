@@ -1,20 +1,15 @@
-"""Unit tests for pure-Python export formatters, inline annotations, word diff, and Telegram chunks."""
+"""Unit tests for pure-Python export formatters, inline annotations, and word diff."""
 from __future__ import annotations
-
-import re
-from html.parser import HTMLParser
-
-import pytest
 
 from pharma_ad_compliance.renderers import (
     AnnotatedSegment,
     DiffToken,
     build_annotated_segments,
     build_word_diff,
+    export,
     format_html_report,
     format_markdown_report,
     format_plain_text_report,
-    format_telegram_chunks,
 )
 from pharma_ad_compliance.schemas import (
     CaseRef,
@@ -76,49 +71,11 @@ def _report(
     )
 
 
-class _TelegramTagValidator(HTMLParser):
-    """Verify Telegram chunks only use allowed tags and balance them cleanly."""
-
-    ALLOWED = {"b", "i", "code", "blockquote"}
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=False)
-        self.stack: list[str] = []
-        self.errors: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag not in self.ALLOWED:
-            self.errors.append(f"unexpected start tag <{tag}>")
-        if attrs:
-            self.errors.append(f"unexpected attrs on <{tag}>: {attrs}")
-        self.stack.append(tag)
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag not in self.ALLOWED:
-            self.errors.append(f"unexpected end tag </{tag}>")
-            return
-        if not self.stack or self.stack[-1] != tag:
-            self.errors.append(f"mismatched </{tag}> with stack {self.stack}")
-            return
-        self.stack.pop()
-
-    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self.errors.append(f"unexpected self-closing tag <{tag}/>")
+# ─── export surface ───────────────────────────────────────────────────────────
 
 
-def _assert_valid_telegram_html(chunk: str) -> None:
-    validator = _TelegramTagValidator()
-    validator.feed(chunk)
-    validator.close()
-    assert not validator.errors, f"Telegram HTML errors: {validator.errors} in {chunk!r}"
-    assert not validator.stack, f"Unclosed tags {validator.stack} in {chunk!r}"
-    # No truncated HTML entity at chunk boundary or bare '&' not starting a valid entity.
-    assert not re.search(r"&(?!(?:lt|gt|amp|quot|#\d+|#x[0-9a-fA-F]+);)", chunk), (
-        f"Broken or unescaped '&' in Telegram chunk: {chunk!r}"
-    )
-    assert not re.search(r"<(b|i|code|blockquote)></\1>", chunk), (
-        f"Empty tag pair in Telegram chunk: {chunk!r}"
-    )
+def test_telegram_formatter_removed():
+    assert not hasattr(export, "format_telegram_chunks")
 
 
 # ─── build_annotated_segments ─────────────────────────────────────────────────
@@ -315,101 +272,4 @@ def test_format_html_report_escapes_xss_in_quotes_and_feedback():
     assert "</html>" in html
 
 
-# ─── telegram chunks ──────────────────────────────────────────────────────────
 
-
-def test_format_telegram_chunks_escapes_html_and_respects_max_len():
-    long_violations = [
-        _v(
-            Severity.CRITICAL if i % 3 == 0 else Severity.WARNING,
-            quote=f"Фрагмент #{i} <script>alert({i})</script> & <tags> " + ("очень длинный текст " * 12),
-            explanation=f"Подробное объяснение #{i} <img src=x onerror=alert(1)> " + ("нарушение закона " * 10),
-            suggested_fix=f"Безопасная замена #{i} <tag> " + ("формулировка " * 8),
-        )
-        for i in range(15)
-    ]
-    best_variant = RewriteVariant(
-        text="Лучший compliant-текст с <tags> & примерами.",
-        frame="jtbd",
-        compliance_passed=True,
-        quality_score=_score(90),
-    )
-    report = _report(
-        *long_violations,
-        variants=(
-            RewriteVariant(
-                text="Запасной вариант.",
-                frame="benefit",
-                compliance_passed=True,
-                quality_score=_score(65),
-            ),
-            best_variant,
-        ),
-        diagnostics={"failed_checkers": ["art24_other"]},
-    )
-
-    chunks = format_telegram_chunks(report, max_len=4000)
-
-    assert len(chunks) >= 2
-    for chunk in chunks:
-        assert len(chunk) <= 4000
-        assert "<script>" not in chunk
-        assert "<img" not in chunk
-        assert "<tags>" not in chunk
-        _assert_valid_telegram_html(chunk)
-
-    joined = "\n\n".join(chunks)
-    assert "art24_other" in joined
-    assert "частич" in joined.lower()
-    assert "Не соответствует" in joined
-    assert "Лучший compliant-текст" in joined
-    assert "90/100" in joined
-
-
-def test_format_telegram_chunks_handles_oversized_single_line_without_breaking_tags():
-    huge_quote = "<script>" + ("ДлинноеСловоБезПробелов" * 40) + "&<>\"'"
-    report = _report(
-        _v(Severity.CRITICAL, quote=huge_quote, explanation="Объяснение."),
-        rewritten_text="Готовый безопасный вариант.",
-    )
-
-    chunks = format_telegram_chunks(report, max_len=160)
-
-    assert len(chunks) > 2
-    for chunk in chunks:
-        assert len(chunk) <= 160
-        assert "<script>" not in chunk
-        _assert_valid_telegram_html(chunk)
-    joined = "".join(chunks)
-    assert "&amp;&lt;&gt;&quot;&#x27;" in joined
-
-
-def test_format_telegram_chunks_splits_multiline_blockquote_with_balanced_tags():
-    multiline_quote = "\n".join(f"Строка {i}: <tag> описание нарушения" for i in range(12))
-    report = _report(
-        _v(Severity.CRITICAL, quote=multiline_quote, explanation="Объяснение."),
-        rewritten_text="Безопасный вариант.",
-    )
-
-    chunks = format_telegram_chunks(report, max_len=180)
-
-    assert len(chunks) >= 3
-    for chunk in chunks:
-        assert len(chunk) <= 180
-        assert "<tag>" not in chunk
-        _assert_valid_telegram_html(chunk)
-    assert "Строка 11" in "\n".join(chunks)
-
-
-def test_format_telegram_chunks_empty_compliant_report():
-    report = _report(extracted_text="Нейтральный текст.")
-    chunks = format_telegram_chunks(report)
-    assert len(chunks) == 1
-    assert len(chunks[0]) <= 4000
-    assert "Соответствует" in chunks[0]
-    _assert_valid_telegram_html(chunks[0])
-
-
-def test_format_telegram_chunks_rejects_non_positive_max_len():
-    with pytest.raises(ValueError):
-        format_telegram_chunks(_report(), max_len=0)

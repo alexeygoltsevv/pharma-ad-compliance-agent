@@ -1,47 +1,28 @@
-"""Thin wrapper around `google-antigravity` SDK for structured-output LLM calls.
+"""Thin OpenAI-compatible HTTP client for RF/on-prem LLM deployments.
 
-Supports Gemini Developer API (`GEMINI_API_KEY`, default) and Vertex AI:
-- Standard Mode (ADC): `PHARMA_AD_VERTEX=1` with `GOOGLE_CLOUD_PROJECT` and
-  `GOOGLE_CLOUD_LOCATION`.
-- Express Mode: `PHARMA_AD_VERTEX=1` with `GOOGLE_API_KEY` or `GEMINI_API_KEY`
-  (when `GOOGLE_CLOUD_PROJECT` and `GOOGLE_CLOUD_LOCATION` are unset).
-Each call runs with `CapabilitiesConfig(enabled_tools=[], enable_subagents=False)`
-so the agent is pure text/image-in, text/JSON-out and cannot invoke tools or
-spawn subagents on untrusted creative content.
+Supports local vLLM / SGLang / Ollama servers as well as Russian corporate
+endpoints exposing ``POST /chat/completions`` (Cloud.ru, Yandex AI Studio,
+GigaChat OpenAI proxy).
+
+SAFETY INVARIANT: never pass ``tools``, ``tool_choice``, or ``functions`` in
+the request payload — ad copy, PDFs, banners, and URLs are untrusted data.
 """
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
 import random
 import re
 import time
-from typing import Any, TypeVar
+from dataclasses import dataclass
+from typing import Any, Literal, TypeVar
+from urllib.parse import urlparse
 from weakref import WeakKeyDictionary
 
-from google.antigravity import (
-    Agent,
-    CapabilitiesConfig,
-    GeminiAPIEndpoint,
-    GeminiModelOptions,
-    Image,
-    LocalAgentConfig,
-    ModelTarget,
-    ModelType,
-    ThinkingLevel,
-    VertexEndpoint,
-    types,
-)
-from google.antigravity.types import (
-    AntigravityCancelledError,
-    AntigravityConnectionError,
-    AntigravityExecutionError,
-    AntigravityValidationError,
-    ToolExecutionError,
-    UsageMetadata,
-)
+import httpx
 from pydantic import BaseModel, ValidationError
 
 # (media_type, raw_bytes) pairs for vision input, e.g. ("image/png", b"...").
@@ -51,9 +32,14 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 
-DEFAULT_MODEL = os.environ.get("PHARMA_AD_MODEL", "gemini-2.5-pro")
+_DEFAULT_BASE_URL = "http://127.0.0.1:8000/v1"
+_DEFAULT_MODEL_NAME = "Qwen/Qwen2.5-72B-Instruct"
+_DEFAULT_FAST_MODEL_NAME = "Qwen/Qwen2.5-14B-Instruct"
+
+DEFAULT_MODEL = os.environ.get("PHARMA_AD_MODEL", _DEFAULT_MODEL_NAME)
 # Shared fast model for mechanical tasks (classifier, editor rewrite, scoring, OCR).
-FAST_MODEL = os.environ.get("PHARMA_AD_FAST_MODEL", "gemini-2.5-flash")
+FAST_MODEL = os.environ.get("PHARMA_AD_FAST_MODEL", _DEFAULT_FAST_MODEL_NAME)
+VISION_MODEL: str | None = os.environ.get("PHARMA_AD_VISION_MODEL", "").strip() or None
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -63,16 +49,56 @@ def _env_flag(name: str, default: bool) -> bool:
     return raw.strip().lower() not in ("", "0", "false", "no", "off")
 
 
-def _use_vertex() -> bool:
-    return (
-        _env_flag("PHARMA_AD_VERTEX", False)
-        or _env_flag("GOOGLE_GENAI_USE_VERTEXAI", False)
-        or _env_flag("GOOGLE_GENAI_USE_ENTERPRISE", False)
+def _json_schema_mode() -> Literal["auto", "off"]:
+    raw = os.environ.get("PHARMA_AD_JSON_SCHEMA_MODE", "auto").strip().lower()
+    if raw in ("off", "0", "false", "no"):
+        return "off"
+    if raw in ("", "auto"):
+        return "auto"
+    logger.warning("Unknown PHARMA_AD_JSON_SCHEMA_MODE=%r; defaulting to 'auto'", raw)
+    return "auto"
+
+
+@dataclass(frozen=True)
+class LLMConfig:
+    """Resolved runtime configuration for the OpenAI-compatible LLM endpoint."""
+
+    base_url: str
+    api_key: str | None
+    model: str
+    fast_model: str
+    vision_base_url: str | None
+    vision_model: str | None
+    timeout_s: float
+    max_concurrency: int
+    json_schema_mode: Literal["auto", "off"] = "auto"
+
+
+def load_llm_config() -> LLMConfig:
+    """Read OpenAI-compatible LLM settings dynamically from environment variables."""
+    base_url = (os.environ.get("PHARMA_AD_LLM_BASE_URL", "").strip() or _DEFAULT_BASE_URL).rstrip(
+        "/"
     )
-
-
-def _thinking_enabled() -> bool:
-    return _env_flag("PHARMA_AD_THINKING", False)
+    api_key = os.environ.get("PHARMA_AD_LLM_API_KEY", "").strip() or None
+    model = os.environ.get("PHARMA_AD_MODEL", "").strip() or _DEFAULT_MODEL_NAME
+    fast_model = os.environ.get("PHARMA_AD_FAST_MODEL", "").strip() or _DEFAULT_FAST_MODEL_NAME
+    vision_base_url = os.environ.get("PHARMA_AD_VISION_BASE_URL", "").strip().rstrip("/") or None
+    vision_model = os.environ.get("PHARMA_AD_VISION_MODEL", "").strip() or None
+    timeout_raw = os.environ.get("PHARMA_AD_LLM_TIMEOUT", "").strip()
+    timeout_s = float(timeout_raw) if timeout_raw else 120.0
+    conc_raw = os.environ.get("PHARMA_AD_MAX_CONCURRENCY", "").strip()
+    max_concurrency = int(conc_raw) if conc_raw else 6
+    return LLMConfig(
+        base_url=base_url,
+        api_key=api_key,
+        model=model,
+        fast_model=fast_model,
+        vision_base_url=vision_base_url,
+        vision_model=vision_model,
+        timeout_s=timeout_s,
+        max_concurrency=max_concurrency,
+        json_schema_mode=_json_schema_mode(),
+    )
 
 
 # Per-call latency logging. Off by default; enable with PHARMA_AD_TIMING=1.
@@ -80,23 +106,30 @@ _TIMING = _env_flag("PHARMA_AD_TIMING", False)
 if _TIMING and not logging.getLogger().handlers:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
-# Cap concurrent Antigravity agent sessions (6 fits all rule checkers in one wave).
-_CONCURRENT_LLM_CALLS = int(os.environ.get("PHARMA_AD_MAX_CONCURRENCY", "6"))
+# Cap concurrent LLM calls per event loop (6 fits all rule checkers in one wave).
 _SEMAPHORES: WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = (
     WeakKeyDictionary()
 )
 
 _MAX_RETRIES = 2
 _RETRY_INITIAL_DELAY = 1.5  # seconds; doubles on each retry
+_TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_SCHEMA_ERROR_MARKERS = (
+    "response_format",
+    "json_schema",
+    "json schema",
+    "guided_json",
+    "structured",
+    "unsupported parameter",
+    "extra inputs are not permitted",
+    "unknown field",
+)
 
-# Hard ceiling per LLM call (model execution time only; semaphore wait excluded).
-_LLM_TIMEOUT = float(os.environ.get("PHARMA_AD_LLM_TIMEOUT", "120"))
-
+_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>.*?</think>", re.IGNORECASE | re.DOTALL)
+_THINK_UNCLOSED_RE = re.compile(r"<think\b[^>]*>.*$", re.IGNORECASE | re.DOTALL)
 _JSON_BLOCK_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL)
 _JSON_START_RE = re.compile(r"[\[{]")
 _JSON_DECODER = json.JSONDecoder()
-
-_PROMPT_CACHE_WARNED = False
 
 
 class LLMOutputError(RuntimeError):
@@ -104,272 +137,336 @@ class LLMOutputError(RuntimeError):
 
 
 class LLMUnavailableError(RuntimeError):
-    """Raised when all retries to the underlying Antigravity SDK fail."""
+    """Raised when requests to the OpenAI-compatible LLM endpoint fail."""
 
 
-class _NonTransientStopError(RuntimeError):
-    """Raised when the model terminates with a non-retryable StopReason."""
-
-    def __init__(self, message: str, *, stop_reason: types.StopReason) -> None:
-        super().__init__(message)
-        self.stop_reason = stop_reason
-
-
-def _vertex_auth() -> tuple[str | None, str | None, str | None]:
-    """Resolve mutually exclusive Vertex auth as `(project, location, api_key)`.
-
-    Standard Mode (`project`/`location`) takes precedence whenever either
-    `GOOGLE_CLOUD_PROJECT` or `GOOGLE_CLOUD_LOCATION` is set; otherwise Express
-    Mode uses `GOOGLE_API_KEY` or `GEMINI_API_KEY`.
-    """
-    project = os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip() or None
-    location = os.environ.get("GOOGLE_CLOUD_LOCATION", "").strip() or None
-    if project or location:
-        return project, location, None
-    api_key = (
-        os.environ.get("GOOGLE_API_KEY", "").strip()
-        or os.environ.get("GEMINI_API_KEY", "").strip()
-        or None
-    )
-    return None, None, api_key
+def _parse_provider_host(base_url: str) -> str:
+    """Extract only host[:port] from an http(s) URL, never credentials, path, or query."""
+    if not base_url:
+        return ""
+    parsed = urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return ""
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    return f"{host}:{port}" if port is not None else host
 
 
 def auth_summary() -> dict[str, str | bool]:
-    """Return a non-secret summary of LLM authentication configuration."""
-    if _use_vertex():
-        project, location, api_key = _vertex_auth()
-        if api_key is not None:
-            return {
-                "mode": "vertex",
-                "configured": True,
-                "vertex": True,
-                "vertex_mode": "express",
-            }
-        configured = bool(project and location)
-        return {
-            "mode": "vertex" if configured else "unconfigured",
-            "configured": configured,
-            "vertex": True,
-            "has_project": bool(project),
-            "has_location": bool(location),
-        }
-    has_api_key = bool(os.environ.get("GEMINI_API_KEY", "").strip())
+    """Return a non-secret summary of LLM endpoint configuration."""
+    config = load_llm_config()
+    provider_host = _parse_provider_host(config.base_url)
+    configured = bool(provider_host)
     return {
-        "mode": "api_key" if has_api_key else "unconfigured",
-        "configured": has_api_key,
-        "vertex": False,
+        "mode": "openai_compatible" if configured else "unconfigured",
+        "configured": configured,
+        "provider_host": provider_host,
+        "has_api_key": bool(config.api_key),
     }
 
 
-def _get_semaphore() -> asyncio.Semaphore:
+def _get_semaphore(max_concurrency: int | None = None) -> asyncio.Semaphore:
     """Return a concurrency semaphore bound to the currently running event loop."""
     loop = asyncio.get_running_loop()
     sem = _SEMAPHORES.get(loop)
     if sem is None:
-        sem = asyncio.Semaphore(_CONCURRENT_LLM_CALLS)
+        limit = max_concurrency if max_concurrency is not None else load_llm_config().max_concurrency
+        sem = asyncio.Semaphore(limit)
         _SEMAPHORES[loop] = sem
     return sem
 
 
-def _is_transient_sdk_error(exc: BaseException) -> bool:
-    """Decide whether a failed call is worth retrying."""
-    if isinstance(
-        exc,
-        AntigravityValidationError | AntigravityCancelledError | ToolExecutionError,
-    ):
-        return False
-    stop_reason = getattr(exc, "stop_reason", None)
-    if stop_reason == types.StopReason.QUOTA_EXHAUSTED:
-        return False
-    msg = str(exc).upper()
-    if (
-        "QUOTA_EXHAUSTED" in msg
-        or "QUOTA EXHAUSTED" in msg
-        or "API_KEY" in msg
-        or "UNAUTHENTICATED" in msg
-        or "PERMISSION_DENIED" in msg
-    ):
-        return False
-    if isinstance(exc, TimeoutError | AntigravityConnectionError | AntigravityExecutionError):
-        return True
-    return (
-        "UNAVAILABLE" in msg
-        or "DEADLINE_EXCEEDED" in msg
-        or "CONNECTION" in msg
-        or "TEMPORARY" in msg
-    )
+def _strip_think_tags(raw: str) -> str:
+    """Remove ``<think>...</think>`` reasoning blocks and any unclosed ``<think>`` tail."""
+    cleaned = _THINK_BLOCK_RE.sub("", raw)
+    return _THINK_UNCLOSED_RE.sub("", cleaned)
 
 
-def _build_agent_config(
+def _is_transient_status(status_code: int) -> bool:
+    return status_code in _TRANSIENT_STATUS_CODES
+
+
+def _is_unsupported_json_schema_error(status_code: int, body_text: str) -> bool:
+    if status_code not in (400, 422):
+        return False
+    lowered = body_text.lower()
+    return any(marker in lowered for marker in _SCHEMA_ERROR_MARKERS)
+
+
+def _resolve_target(
+    config: LLMConfig,
     *,
+    model: str | None,
+    images: list[ImageInput] | None,
+) -> tuple[str, str]:
+    """Return ``(base_url, resolved_model)`` honoring optional VLM overrides."""
+    if images:
+        base_url = config.vision_base_url or config.base_url
+        resolved_model = config.vision_model or model or config.model
+        return base_url, resolved_model
+    return config.base_url, model or config.model
+
+
+def _build_messages(
+    prompt: str,
     system_prompt: str,
-    model: str | None = None,
-    response_schema: type[BaseModel] | None = None,
-) -> LocalAgentConfig:
-    """Build a locked-down LocalAgentConfig with all tools and subagents disabled."""
-    resolved_model = model or DEFAULT_MODEL
-    options = (
-        None
-        if _thinking_enabled()
-        else GeminiModelOptions(thinking_level=ThinkingLevel.MINIMAL)
-    )
-    if _use_vertex():
-        project, location, vertex_api_key = _vertex_auth()
-        endpoint: GeminiAPIEndpoint | VertexEndpoint = VertexEndpoint(
-            project=project,
-            location=location,
-            api_key=vertex_api_key,
-            options=options,
-        )
-        # Pass vertex and auth kwargs at top level too so LocalAgentConfig's
-        # default image model inherits the matching VertexEndpoint mode.
-        return LocalAgentConfig(
-            system_instructions=system_prompt,
-            # SAFETY INVARIANT: never expose built-in tools or subagents to untrusted ad copy.
-            capabilities=CapabilitiesConfig(enabled_tools=[], enable_subagents=False),
-            response_schema=response_schema,
-            models=[
-                ModelTarget(
-                    name=resolved_model,
-                    types=[ModelType.TEXT],
-                    endpoint=endpoint,
-                )
-            ],
-            vertex=True,
-            project=project,
-            location=location,
-            api_key=vertex_api_key,
-        )
-
-    api_key = os.environ.get("GEMINI_API_KEY", "").strip() or None
-    endpoint = GeminiAPIEndpoint(
-        api_key=api_key,
-        options=options,
-    )
-    return LocalAgentConfig(
-        system_instructions=system_prompt,
-        # SAFETY INVARIANT: never expose built-in tools or subagents to untrusted ad copy.
-        capabilities=CapabilitiesConfig(enabled_tools=[], enable_subagents=False),
-        response_schema=response_schema,
-        models=[
-            ModelTarget(
-                name=resolved_model,
-                types=[ModelType.TEXT],
-                endpoint=endpoint,
-            )
-        ],
-        vertex=False,
-        api_key=api_key,
-    )
-
-
-def _build_prompt(
-    text: str, images: list[ImageInput] | None = None
-) -> str | list[str | Image]:
-    """Return a plain string for text-only calls, or `[text, Image, ...]` for vision."""
+    images: list[ImageInput] | None = None,
+) -> list[dict[str, Any]]:
+    """Build OpenAI chat-completions messages with optional base64 image_url parts."""
+    messages: list[dict[str, Any]] = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
     if not images:
-        return text
-    parts: list[str | Image] = [text]
+        messages.append({"role": "user", "content": prompt})
+        return messages
+
+    parts: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
     for media_type, data in images:
-        parts.append(Image(data=data, mime_type=media_type))
-    return parts
+        encoded = base64.b64encode(data).decode("ascii")
+        parts.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:{media_type};base64,{encoded}"},
+            }
+        )
+    messages.append({"role": "user", "content": parts})
+    return messages
 
 
-async def _execute_agent(
-    prompt: str | list[str | Image],
-    config: LocalAgentConfig,
+def _messages_with_schema_hint(
+    messages: list[dict[str, Any]],
+    response_schema: type[BaseModel],
+) -> list[dict[str, Any]]:
+    """Append compact JSON schema instructions when ``response_format`` is omitted."""
+    schema_json = json.dumps(response_schema.model_json_schema(), ensure_ascii=False)
+    hint = f"\n\nОтветь строго валидным JSON по схеме:\n{schema_json}"
+    if messages and messages[0].get("role") == "system" and isinstance(messages[0].get("content"), str):
+        updated = dict(messages[0])
+        updated["content"] = messages[0]["content"] + hint
+        return [updated, *messages[1:]]
+    return [{"role": "system", "content": hint.strip()}, *messages]
+
+
+def _build_payload(
     *,
-    expect_structured: bool,
-) -> tuple[str | dict[str, Any], bool]:
-    """Run a single turn via Antigravity Agent and return `(payload, saw_thinking)`."""
-    async with Agent(config) as agent:
-        response = await agent.chat(prompt)
-        if expect_structured:
-            structured = await response.structured_output()
-            if structured is not None:
-                if isinstance(structured, dict):
-                    payload: str | dict[str, Any] = structured
-                elif isinstance(structured, BaseModel):
-                    payload = structured.model_dump()
-                elif isinstance(structured, str):
-                    payload = structured
-                else:
-                    payload = json.dumps(structured, ensure_ascii=False)
-            else:
-                payload = (await response.text()).strip()
-        else:
-            payload = (await response.text()).strip()
+    model: str,
+    messages: list[dict[str, Any]],
+    response_schema: type[BaseModel] | None,
+    use_json_schema: bool,
+) -> dict[str, Any]:
+    """Build a locked-down chat-completions payload with zero tool definitions."""
+    # SAFETY INVARIANT: never send tools, tool_choice, or functions on untrusted ad copy.
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": messages,
+    }
+    if response_schema is not None and use_json_schema:
+        payload["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": response_schema.__name__,
+                "schema": response_schema.model_json_schema(),
+            },
+        }
+    return payload
 
-        stop_reason = response.stop_reason
-        if stop_reason == types.StopReason.QUOTA_EXHAUSTED:
-            raise _NonTransientStopError(
-                f"Model stopped with {stop_reason.value}",
-                stop_reason=stop_reason,
-            )
-        if stop_reason is not None and stop_reason != types.StopReason.UNSPECIFIED:
-            model_name = config.models[0].name if config.models else DEFAULT_MODEL
-            logger.warning(
-                "Antigravity model %s stopped with non-default stop_reason=%s",
-                model_name,
-                getattr(stop_reason, "value", stop_reason),
-            )
 
-        saw_thinking = False
-        async for _thought in response.thoughts:
-            saw_thinking = True
-            break
+async def _post_chat_completions(
+    *,
+    url: str,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    timeout_s: float,
+) -> httpx.Response:
+    """Send a single POST request to an OpenAI-compatible ``/chat/completions`` URL."""
+    async with httpx.AsyncClient(timeout=timeout_s) as client:
+        return await client.post(url, headers=headers, json=payload)
 
-        _log_usage_metadata(response.usage_metadata, has_system_prompt=bool(config.system_instructions))
-        return payload, saw_thinking
+
+def _extract_message_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        chunks: list[str] = []
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                chunks.append(part["text"])
+            elif isinstance(part, str):
+                chunks.append(part)
+        return "".join(chunks)
+    if content is None:
+        return ""
+    raise LLMOutputError(f"Unsupported assistant message content type: {type(content).__name__}")
+
+
+def _parse_chat_completion(
+    response: httpx.Response,
+    *,
+    resolved_model: str,
+    elapsed: float,
+) -> str:
+    """Extract and sanitize assistant text from a 200 OK chat-completions response."""
+    try:
+        data = response.json()
+    except ValueError as e:
+        raise LLMOutputError(f"LLM endpoint returned non-JSON body: {response.text[:300]!r}") from e
+
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise LLMOutputError(
+            f"LLM endpoint response missing non-empty choices: {response.text[:300]!r}"
+        )
+
+    choice = choices[0]
+    finish_reason = choice.get("finish_reason")
+    if finish_reason is not None and finish_reason not in ("stop", ""):
+        logger.warning(
+            "LLM model %s stopped with non-default finish_reason=%s",
+            resolved_model,
+            finish_reason,
+        )
+
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        raise LLMOutputError(
+            f"LLM endpoint choice missing message object: {response.text[:300]!r}"
+        )
+
+    raw_content = _extract_message_content(message.get("content"))
+    saw_thinking = "<think" in raw_content.lower()
+    cleaned = _strip_think_tags(raw_content).strip()
+
+    _log_call_observability(
+        resolved_model=resolved_model,
+        elapsed=elapsed,
+        saw_thinking=saw_thinking,
+        out_chars=len(cleaned),
+    )
+    _log_usage_metadata(data.get("usage"))
+    return cleaned
+
+
+def _redact_secret(text: str, secret: str | None) -> str:
+    if secret and secret in text:
+        return text.replace(secret, "[REDACTED]")
+    return text
 
 
 async def _run_with_retries(
     *,
-    prompt: str | list[str | Image],
-    config: LocalAgentConfig,
-    resolved_model: str,
-    expect_structured: bool,
-) -> str | dict[str, Any]:
-    """Execute an agent call under the per-loop semaphore with timeout and retries."""
+    prompt: str,
+    system_prompt: str,
+    model: str | None = None,
+    images: list[ImageInput] | None = None,
+    response_schema: type[BaseModel] | None = None,
+) -> str:
+    """Execute chat-completions call with concurrency cap, timeout, fallback, and retries."""
+    config = load_llm_config()
+    base_url, resolved_model = _resolve_target(config, model=model, images=images)
+    provider_host = _parse_provider_host(base_url) or "<invalid-host>"
+    url = f"{base_url.rstrip('/')}/chat/completions"
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if config.api_key:
+        headers["Authorization"] = f"Bearer {config.api_key}"
+
+    base_messages = _build_messages(prompt, system_prompt, images=images)
+    use_json_schema = response_schema is not None and config.json_schema_mode == "auto"
+    schema_fallback_used = False
     last_exc: BaseException | None = None
-    for attempt in range(_MAX_RETRIES + 1):
+    attempt = 0
+
+    while attempt <= _MAX_RETRIES:
+        messages = (
+            _messages_with_schema_hint(base_messages, response_schema)
+            if response_schema is not None and not use_json_schema
+            else base_messages
+        )
+        payload = _build_payload(
+            model=resolved_model,
+            messages=messages,
+            response_schema=response_schema,
+            use_json_schema=use_json_schema,
+        )
         try:
-            async with _get_semaphore():
+            async with _get_semaphore(config.max_concurrency):
                 started = time.perf_counter()
-                payload, saw_thinking = await asyncio.wait_for(
-                    _execute_agent(prompt, config, expect_structured=expect_structured),
-                    timeout=_LLM_TIMEOUT,
+                response = await asyncio.wait_for(
+                    _post_chat_completions(
+                        url=url,
+                        headers=headers,
+                        payload=payload,
+                        timeout_s=config.timeout_s,
+                    ),
+                    timeout=config.timeout_s,
                 )
-                elapsed = time.perf_counter() - started
-                out_chars = (
-                    len(payload)
-                    if isinstance(payload, str)
-                    else len(json.dumps(payload, ensure_ascii=False))
+            elapsed = time.perf_counter() - started
+
+            if response.status_code >= 400:
+                if (
+                    use_json_schema
+                    and not schema_fallback_used
+                    and _is_unsupported_json_schema_error(response.status_code, response.text)
+                ):
+                    logger.info(
+                        "LLM endpoint (%s) rejected response_format json_schema (HTTP %d); "
+                        "retrying once without response_format",
+                        provider_host,
+                        response.status_code,
+                    )
+                    use_json_schema = False
+                    schema_fallback_used = True
+                    continue
+
+                body_preview = _redact_secret(response.text[:300], config.api_key)
+                status_err = RuntimeError(
+                    f"HTTP {response.status_code} from {provider_host}: {body_preview}"
                 )
-                _log_call_observability(
-                    resolved_model=resolved_model,
-                    elapsed=elapsed,
-                    saw_thinking=saw_thinking,
-                    out_chars=out_chars,
-                )
-                return payload
-        except Exception as e:  # noqa: BLE001 — SDK raises mixed exception types
-            last_exc = e
-            if attempt < _MAX_RETRIES and _is_transient_sdk_error(e):
+                if attempt < _MAX_RETRIES and _is_transient_status(response.status_code):
+                    last_exc = status_err
+                    delay = _RETRY_INITIAL_DELAY * (2**attempt) + random.uniform(0, 0.5)
+                    logger.warning(
+                        "Transient LLM HTTP error (attempt %s/%s): %s — retrying in %.1fs",
+                        attempt + 1,
+                        _MAX_RETRIES + 1,
+                        status_err,
+                        delay,
+                    )
+                    await asyncio.sleep(delay)
+                    attempt += 1
+                    continue
+                raise LLMUnavailableError(
+                    f"LLM endpoint ({provider_host}) returned HTTP {response.status_code}: "
+                    f"{body_preview}"
+                ) from status_err
+
+            return _parse_chat_completion(
+                response,
+                resolved_model=resolved_model,
+                elapsed=elapsed,
+            )
+        except (LLMOutputError, LLMUnavailableError):
+            raise
+        except (TimeoutError, httpx.TimeoutException, httpx.TransportError) as exc:
+            last_exc = exc
+            if attempt < _MAX_RETRIES:
                 delay = _RETRY_INITIAL_DELAY * (2**attempt) + random.uniform(0, 0.5)
                 logger.warning(
-                    "Transient Antigravity SDK error (attempt %s/%s): %s — retrying in %.1fs",
+                    "Transient LLM transport error (attempt %s/%s): %s — retrying in %.1fs",
                     attempt + 1,
                     _MAX_RETRIES + 1,
-                    e,
+                    exc,
                     delay,
                 )
                 await asyncio.sleep(delay)
+                attempt += 1
                 continue
             break
 
     raise LLMUnavailableError(
-        f"Antigravity SDK failed after {_MAX_RETRIES + 1} attempt(s): {last_exc}"
+        f"LLM endpoint ({provider_host}) failed after {_MAX_RETRIES + 1} attempt(s): {last_exc}"
     ) from last_exc
 
 
@@ -380,22 +477,14 @@ async def _collect_text(
     images: list[ImageInput] | None = None,
     response_schema: type[BaseModel] | None = None,
 ) -> str:
-    """Run a single-turn Antigravity call and return text (JSON-serializing dicts)."""
-    resolved_model = model or DEFAULT_MODEL
-    config = _build_agent_config(
+    """Run a single-turn OpenAI-compatible call and return cleaned assistant text."""
+    return await _run_with_retries(
+        prompt=prompt,
         system_prompt=system_prompt,
-        model=resolved_model,
+        model=model,
+        images=images,
         response_schema=response_schema,
     )
-    payload = await _run_with_retries(
-        prompt=_build_prompt(prompt, images),
-        config=config,
-        resolved_model=resolved_model,
-        expect_structured=response_schema is not None,
-    )
-    if isinstance(payload, dict):
-        return json.dumps(payload, ensure_ascii=False)
-    return payload
 
 
 def _log_call_observability(
@@ -416,47 +505,20 @@ def _log_call_observability(
         )
 
 
-def _log_usage_metadata(
-    usage: UsageMetadata | None,
-    *,
-    has_system_prompt: bool,
-) -> None:
-    """Log token usage metadata when available. Defensive — never raises."""
-    global _PROMPT_CACHE_WARNED
-    if usage is None:
+def _log_usage_metadata(usage: Any) -> None:
+    """Log OpenAI-style token usage metadata when PHARMA_AD_TIMING is enabled."""
+    if not _TIMING or not isinstance(usage, dict):
         return
-    try:
-        in_tokens = usage.prompt_token_count
-        out_tokens = usage.candidates_token_count
-        thoughts_tokens = usage.thoughts_token_count
-        cache_read = usage.cached_content_token_count
-    except AttributeError:
-        return
-
-    cache_hit = isinstance(cache_read, int) and cache_read > 0
-    if _TIMING or cache_hit:
-        logger.info(
-            "llm usage: in=%s out=%s thoughts=%s cache_read=%s",
-            in_tokens,
-            out_tokens,
-            thoughts_tokens,
-            cache_read,
-        )
-    if (
-        not _PROMPT_CACHE_WARNED
-        and has_system_prompt
-        and isinstance(cache_read, int)
-        and cache_read == 0
-    ):
-        logger.info(
-            "no prompt caching observed; consider trimming static system prompt "
-            "or checking PHARMA_AD_THINKING / model settings"
-        )
-        _PROMPT_CACHE_WARNED = True
+    logger.info(
+        "llm usage: in=%s out=%s total=%s",
+        usage.get("prompt_tokens"),
+        usage.get("completion_tokens"),
+        usage.get("total_tokens"),
+    )
 
 
 def _find_json_span(text: str) -> str | None:
-    """Return the earliest valid JSON object or array substring in `text`."""
+    """Return the earliest valid JSON object or array substring in ``text``."""
     for match in _JSON_START_RE.finditer(text):
         start = match.start()
         try:
@@ -469,21 +531,22 @@ def _find_json_span(text: str) -> str | None:
 
 
 def _extract_json(raw: str) -> str:
-    """Pull the first valid JSON object/array out of free-form model output.
+    """Strip ``<think>`` blocks and pull the first valid JSON object/array from model output.
 
-    Tries fenced code blocks first, then scans from each `{` or `[` with
-    `json.JSONDecoder().raw_decode` so brackets, braces, and escaped quotes
+    Tries fenced code blocks first, then scans from each ``{`` or ``[`` with
+    ``json.JSONDecoder().raw_decode`` so brackets, braces, and escaped quotes
     inside JSON strings are handled accurately.
     """
-    for fenced in _JSON_BLOCK_RE.finditer(raw):
+    cleaned = _strip_think_tags(raw)
+    for fenced in _JSON_BLOCK_RE.finditer(cleaned):
         span = _find_json_span(fenced.group(1))
         if span is not None:
             return span
-    span = _find_json_span(raw)
+    span = _find_json_span(cleaned)
     if span is not None:
         return span
     raise LLMOutputError(
-        f"no JSON object or array found in model output: {raw[:200]!r}"
+        f"no JSON object or array found in model output: {cleaned[:200]!r}"
     )
 
 
@@ -495,34 +558,24 @@ async def run_json(
     model: str | None = None,
     images: list[ImageInput] | None = None,
 ) -> T:
-    """Call Antigravity SDK with native `response_schema`, falling back to text JSON parsing."""
-    resolved_model = model or DEFAULT_MODEL
-    config = _build_agent_config(
+    """Call OpenAI-compatible ``/chat/completions`` and validate JSON into ``schema``."""
+    result = await _run_with_retries(
+        prompt=prompt,
         system_prompt=system_prompt,
-        model=resolved_model,
+        model=model,
+        images=images,
         response_schema=schema,
     )
-    result = await _run_with_retries(
-        prompt=_build_prompt(prompt, images),
-        config=config,
-        resolved_model=resolved_model,
-        expect_structured=True,
-    )
-    if isinstance(result, dict):
-        data: Any = result
-        raw_for_error = json.dumps(result, ensure_ascii=False)
-    else:
-        payload = _extract_json(result)
-        raw_for_error = result
-        try:
-            data = json.loads(payload)
-        except json.JSONDecodeError as e:
-            raise LLMOutputError(f"Model returned invalid JSON:\n{result[:500]}") from e
+    payload = _extract_json(result)
+    try:
+        data = json.loads(payload)
+    except json.JSONDecodeError as e:
+        raise LLMOutputError(f"Model returned invalid JSON:\n{result[:500]}") from e
     try:
         return schema.model_validate(data)
     except ValidationError as e:
         raise LLMOutputError(
-            f"Model JSON did not match {schema.__name__}: {e}\nRaw: {raw_for_error[:500]}"
+            f"Model JSON did not match {schema.__name__}: {e}\nRaw: {result[:500]}"
         ) from e
 
 
@@ -533,7 +586,7 @@ async def run_text(
     model: str | None = None,
     images: list[ImageInput] | None = None,
 ) -> str:
-    """Same as run_json but returns raw text — used by the editor agent."""
+    """Same as ``run_json`` but returns cleaned text — used by the editor agent."""
     return await _collect_text(
         prompt=prompt,
         system_prompt=system_prompt,

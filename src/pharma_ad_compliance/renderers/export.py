@@ -1,8 +1,8 @@
-"""Pure-Python export formatters, inline annotations, word diff, and Telegram chunks.
+"""Pure-Python export formatters, inline annotations, and word diff.
 
 UI-framework-free helpers consumed by the service layer, FastAPI server / Web UI,
-CLI, and Telegram bot. All dynamic content in HTML and Telegram outputs is escaped
-with ``html.escape(..., quote=True)``.
+and CLI. All dynamic content in HTML outputs is escaped with
+``html.escape(..., quote=True)``.
 """
 from __future__ import annotations
 
@@ -30,18 +30,11 @@ from ._shared import (
     format_precedents_line,
     format_severity_badge,
     score_badge,
-    severity_emoji,
     sort_violations_by_priority,
     summary_counts,
 )
 
 _WORD_DIFF_TOKEN_RE = re.compile(r"\S+|\s+")
-_TG_TOKEN_RE = re.compile(
-    r"(</?(?:b|i|code|blockquote)>|&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z]+);|[^\n<&]+|[<&])"
-)
-_TG_OPEN_TAG_RE = re.compile(r"^<(b|i|code|blockquote)>$")
-_TG_CLOSE_TAG_RE = re.compile(r"^</(b|i|code|blockquote)>$")
-_EMPTY_TG_TAG_RE = re.compile(r"<(b|i|code|blockquote)></\1>")
 _ALLOWED_URL_SCHEMES = ("https://", "http://")
 
 _SEVERITY_CSS_CLASS: dict[Severity, str] = {
@@ -190,19 +183,6 @@ def _verdict_text(report: ComplianceReport) -> str:
     if report.is_compliant:
         return "Критических нарушений нет (есть предупреждения / рекомендации)"
     return f"Не соответствует ст. 24 ФЗ-38 (критичных нарушений: {counts['CRITICAL']})"
-
-
-def _best_rewrite_variant(report: ComplianceReport) -> RewriteVariant | None:
-    if not report.rewrite_variants:
-        return None
-    return max(
-        enumerate(report.rewrite_variants),
-        key=lambda iv: (
-            1 if iv[1].compliance_passed else 0,
-            iv[1].quality_score.total if iv[1].quality_score else -1,
-            -iv[0],
-        ),
-    )[1]
 
 
 def _format_fine_rub(fine_rub: int) -> str:
@@ -709,239 +689,3 @@ def _render_annotated_html(text: str, violations: list[Violation]) -> str:
             title = _esc(seg.rule_id or seg.severity.value)
             parts.append(f'<mark class="{css}" title="{title}">{escaped}</mark>')
     return "".join(parts)
-
-
-# ─── Telegram HTML chunk formatter ────────────────────────────────────────────
-
-
-def format_telegram_chunks(
-    report: ComplianceReport,
-    *,
-    max_len: int = 4000,
-) -> list[str]:
-    """Format a ``ComplianceReport`` into balanced Telegram Bot API HTML chunks.
-
-    Uses only the Telegram HTML subset (``<b>``, ``<i>``, ``<code>``,
-    ``<blockquote>``), escapes all dynamic content, and splits chunks cleanly
-    so every chunk has ``len(chunk) <= max_len`` without splitting tags or entities.
-    """
-    if max_len < 1:
-        raise ValueError(f"max_len must be positive, got {max_len}")
-
-    counts = summary_counts(report)
-    sorted_violations = sort_violations_by_priority(report)
-    failed = _failed_checkers(report)
-
-    blocks: list[str] = [
-        "\n".join(
-            [
-                "<b>Отчёт о комплаенс-проверке</b>",
-                f"<b>Категория:</b> {_esc(_drug_class_label(report))}",
-                (
-                    f"<b>Нарушений:</b> {len(report.violations)} "
-                    f"(🔴 {counts['CRITICAL']} · 🟡 {counts['WARNING']} · 🔵 {counts['RECOMMENDATION']})"
-                ),
-                f"<b>Вердикт:</b> {_esc(_verdict_text(report))}",
-            ]
-        )
-    ]
-
-    if failed:
-        checkers = ", ".join(f"<code>{_esc(name)}</code>" for name in failed)
-        blocks.append(
-            f"⚠️ <b>Частичный результат:</b> не удалось выполнить чекеры: {checkers}. "
-            "Повторите проверку для полноты."
-        )
-
-    if sorted_violations:
-        blocks.append("<b>Найденные нарушения</b>")
-        for i, v in enumerate(sorted_violations, 1):
-            art_ref = _rule_article_ref(v)
-            art_suffix = f" ({_esc(art_ref)} ФЗ-38)" if art_ref else ""
-            lines = [
-                f"{severity_emoji(v.severity)} <b>{i}. {_esc(_rule_label(v))}</b>{art_suffix}",
-            ]
-            if v.quote:
-                lines.append(f"<blockquote>«{_esc(v.quote)}»</blockquote>")
-            lines.append(f"<b>Почему:</b> {_esc(v.explanation)}")
-            if v.suggested_fix:
-                lines.append(f"<b>Как исправить:</b> {_esc(v.suggested_fix)}")
-            blocks.append("\n".join(lines))
-
-    best_variant = _best_rewrite_variant(report)
-    if best_variant is not None:
-        frame_label = FRAME_LABELS.get(best_variant.frame, best_variant.frame)
-        header = (
-            f"✍️ <b>Лучший compliant-вариант</b> "
-            f"({_esc(frame_label)} · {_esc(score_badge(best_variant.quality_score))})"
-        )
-        status = f"<i>{_esc(_variant_status_text(best_variant))}</i>"
-        blocks.append(f"{header}\n{status}\n<blockquote>{_esc(best_variant.text)}</blockquote>")
-    elif report.rewritten_text:
-        blocks.append(
-            f"✍️ <b>Compliant-вариант</b>\n<blockquote>{_esc(report.rewritten_text)}</blockquote>"
-        )
-
-    return _split_html_chunks(blocks, max_len)
-
-
-def _close_suffix(open_tags: list[str]) -> str:
-    return "".join(f"</{tag}>" for tag in reversed(open_tags))
-
-
-def _open_prefix(open_tags: list[str]) -> str:
-    return "".join(f"<{tag}>" for tag in open_tags)
-
-
-def _advance_tags(open_tags: list[str], text: str) -> list[str]:
-    tags = list(open_tags)
-    for tok in _TG_TOKEN_RE.findall(text):
-        open_match = _TG_OPEN_TAG_RE.match(tok)
-        if open_match:
-            tags.append(open_match.group(1))
-            continue
-        close_match = _TG_CLOSE_TAG_RE.match(tok)
-        if close_match and tags and tags[-1] == close_match.group(1):
-            tags.pop()
-    return tags
-
-
-def _split_html_chunks(blocks: list[str], max_len: int) -> list[str]:
-    chunks: list[str] = []
-    current = ""
-
-    for block in blocks:
-        if not block:
-            continue
-        if current and len(current) + 2 + len(block) <= max_len:
-            current = f"{current}\n\n{block}"
-            continue
-        if current:
-            chunks.append(current)
-            current = ""
-        if len(block) <= max_len:
-            current = block
-        else:
-            chunks.extend(_split_single_html_block(block, max_len))
-
-    if current:
-        chunks.append(current)
-    return chunks
-
-
-def _split_single_html_block(block: str, max_len: int) -> list[str]:
-    chunks: list[str] = []
-    open_tags: list[str] = []
-    buf = ""
-    has_payload = False
-
-    def flush() -> None:
-        nonlocal buf, has_payload
-        if has_payload:
-            piece = buf + _close_suffix(open_tags)
-            while _EMPTY_TG_TAG_RE.search(piece):
-                piece = _EMPTY_TG_TAG_RE.sub("", piece)
-            if piece:
-                chunks.append(piece)
-        buf = _open_prefix(open_tags)
-        has_payload = False
-
-    for line in block.split("\n"):
-        if not has_payload and not line:
-            continue
-
-        tokens = _TG_TOKEN_RE.findall(line)
-        if not has_payload and tokens and all(_TG_CLOSE_TAG_RE.match(t) for t in tokens):
-            open_tags = _advance_tags(open_tags, line)
-            buf = _open_prefix(open_tags)
-            continue
-
-        end_tags = _advance_tags(open_tags, line)
-        sep = "\n" if has_payload else ""
-        projected = f"{buf}{sep}{line}"
-        if len(projected) + len(_close_suffix(end_tags)) <= max_len:
-            buf = projected
-            open_tags = end_tags
-            has_payload = True
-            continue
-
-        if has_payload:
-            flush()
-            end_tags = _advance_tags(open_tags, line)
-            if len(buf) + len(line) + len(_close_suffix(end_tags)) <= max_len:
-                buf = f"{buf}{line}"
-                open_tags = end_tags
-                has_payload = True
-                continue
-
-        for tok in tokens:
-            open_match = _TG_OPEN_TAG_RE.match(tok)
-            if open_match:
-                tag = open_match.group(1)
-                extra_close = len(f"</{tag}>")
-                if (
-                    has_payload
-                    and len(buf) + len(tok) + 1 + extra_close + len(_close_suffix(open_tags))
-                    > max_len
-                ):
-                    flush()
-                if (
-                    len(buf) + len(tok) + 1 + extra_close + len(_close_suffix(open_tags))
-                    > max_len
-                ):
-                    raise ValueError(f"max_len={max_len} is too small for balanced Telegram HTML")
-                open_tags.append(tag)
-                buf += tok
-                continue
-
-            close_match = _TG_CLOSE_TAG_RE.match(tok)
-            if close_match:
-                tag = close_match.group(1)
-                if open_tags and open_tags[-1] == tag:
-                    open_tags.pop()
-                    if has_payload:
-                        buf += tok
-                    else:
-                        buf = _open_prefix(open_tags)
-                continue
-
-            if tok.startswith("&") and tok.endswith(";") and len(tok) > 2:
-                suffix_len = len(_close_suffix(open_tags))
-                if has_payload and len(buf) + len(tok) + suffix_len > max_len:
-                    flush()
-                if len(buf) + len(tok) + len(_close_suffix(open_tags)) > max_len:
-                    raise ValueError(f"max_len={max_len} is too small for HTML entity {tok!r}")
-                buf += tok
-                has_payload = True
-                continue
-
-            remaining_tok = tok
-            while remaining_tok:
-                suffix_len = len(_close_suffix(open_tags))
-                avail = max_len - len(buf) - suffix_len
-                if len(remaining_tok) <= avail:
-                    buf += remaining_tok
-                    has_payload = True
-                    break
-                if avail <= 0:
-                    if has_payload:
-                        flush()
-                        continue
-                    raise ValueError(f"max_len={max_len} is too small for balanced Telegram HTML")
-                cut = remaining_tok.rfind(" ", 0, avail + 1)
-                if cut > 0:
-                    buf += remaining_tok[:cut]
-                    has_payload = True
-                    flush()
-                    remaining_tok = remaining_tok[cut:].lstrip(" ")
-                elif has_payload:
-                    flush()
-                    remaining_tok = remaining_tok.lstrip(" ")
-                else:
-                    buf += remaining_tok[:avail]
-                    has_payload = True
-                    flush()
-                    remaining_tok = remaining_tok[avail:]
-
-    flush()
-    return chunks

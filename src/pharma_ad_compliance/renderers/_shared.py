@@ -1,7 +1,7 @@
 """Pure-Python helpers shared across report renderers and export formatters.
 
 Kept UI-framework-free so they can be unit-tested cleanly and reused by the
-FastAPI Web UI, CLI, and Telegram bot.
+FastAPI Web UI and CLI.
 """
 from __future__ import annotations
 
