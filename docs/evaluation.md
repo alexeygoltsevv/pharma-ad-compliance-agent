@@ -1,5 +1,7 @@
 # Evaluation
 
+See [`corporate-rf-design.md`](corporate-rf-design.md) for the corporate RF release roadmap (including Release 2 Shadow-Mode Calibration over 30–50 historical MLR cases).
+
 ## Goal
 
 Catch ≥ 90 % of CRITICAL findings from real FAS decisions; ≤ 10 % false-positive rate on a held-out set of approved (FAS-cleared) creatives.
@@ -27,39 +29,39 @@ Each line of any `*.jsonl` file is one case:
 
 ## Running
 
-Requires LLM credentials (`GEMINI_API_KEY`, or Vertex AI via `PHARMA_AD_VERTEX=1` with ADC or Express Mode key).
+Requires a reachable RF or on-prem OpenAI-compatible LLM endpoint (`PHARMA_AD_LLM_BASE_URL` and optional `PHARMA_AD_LLM_API_KEY`, plus `PHARMA_AD_MODEL` / `PHARMA_AD_FAST_MODEL`).
 
 ```bash
 make eval                                                              # full dataset
 .venv/bin/compliance eval --dataset case_law/regression_dataset/       # same, explicit
 ```
 
-Each case runs `run_compliance(..., include_rewrite=False)` — exactly **7 LLM calls per text case** (`1` `drug_classifier_agent` on `FAST_MODEL` + `6` parallel `rule_checkers` on `DEFAULT_MODEL`; parser is free for text, and `editor_agent` / `recheck_agent` / `quality_agent` are skipped).
+Each case runs `run_compliance(..., include_rewrite=False)` — up to **10 LLM calls per text case** (`1` `drug_classifier_agent` on `FAST_MODEL` + up to `9` `ALL_CHECKERS` on `DEFAULT_MODEL`; parser is free for text, and `editor_agent` / `recheck_agent` / `quality_agent` are skipped).
 
 Per-case infrastructure failures (`LLMUnavailableError`, `LLMOutputError`) are caught and reported as `ERROR` without aborting the remaining cases.
 
 ## Why CI doesn't run eval
 
-GitHub Actions runners do not have `GEMINI_API_KEY` or Vertex AI ADC configured, so live LLM regression eval is a local developer gate: run `make eval` before merging prompt or checker changes and include the result in the PR description.
+GitHub Actions runners do not have access to an RF/on-prem LLM endpoint, so live LLM regression eval is a local/on-prem developer gate: run `make eval` before merging prompt or checker changes and record the result in the PR description.
 
 CI (`.github/workflows/ci.yml`) runs on every push/PR to `main`:
-- `ruff check src/ tests/`
+- `ruff check src/ tests/` (and locally `make lint` also includes `alembic/`)
 - `mypy src/`
 - `python -m pharma_ad_compliance.cli --help` (CLI smoke check)
-- `python -m pytest -m "not llm" -v --cov=src --cov-report=term --cov-report=html` (covers schemas, `ComplianceService`, FastAPI server + `_ApiGuardMiddleware`, export/diff/Telegram renderers, aggregator, `recheck_agent`, `quality_agent`, parser SSRF/PDF guards, `_llm` extraction/retry/lockdown, `case_law_matcher`, `storage`, CLI smoke tests, and regression dataset wiring).
+- `python -m pytest -m "not llm" -v` (covers schemas, `ComplianceService`, FastAPI server + RBAC + `_ApiGuardMiddleware`, export/diff/Passport HTML+PDF renderers, `auth`, `db/repositories`, `rag` hybrid retriever + ОХЛП parser + `seed_fas_decisions`, `ocr_engine`, `banner_geometry`, `ohlp_matcher`, `art5`/`art25`/`art18_1` checkers, aggregator, `recheck_agent`, `quality_agent`, parser SSRF/zip/PDF/DOCX/PPTX/batch guards, `_llm` client, `case_law_matcher`, `storage`, CLI `check`/`serve`/`init-admin`/`seed-fas` tests, and regression dataset wiring).
 
 ## Adding cases
 
-1. Find a public FAS ruling on FZ-38 art. 24 at https://fas.gov.ru.
+1. Find a public FAS ruling on FZ-38 at https://fas.gov.ru.
 2. Add `case_law/fas_decisions/<YYYY-MM-DD>-<slug>.md` with YAML frontmatter.
 3. Add a matching entry (`id: fas-<YYYY-MM-DD>-<slug>`) to `case_law/regression_dataset/fas_practice.jsonl` (enforced by [`tests/test_regression_wiring.py`](../tests/test_regression_wiring.py)).
 4. Pair positive cases with a clean control when practical so recall and precision move together.
 5. Run `make eval` locally and record the pass/fail count.
 
-## Known scope gaps
+## Known scope notes
 
-Several clean controls cover cases the pipeline intentionally does not flag, ensuring it does not hallucinate findings on compliant copy:
-
-1. **Visual-layout violations** — e.g., ч. 7 ст. 24 "disclaimer occupies less than 5 % of ad area" (FAS vs. ООО «НПФ Материа Медика Холдинг» / Анаферон детский, 2019). The checkers inspect extracted text only and cannot measure area percentages or font sizes.
-2. **ст. 25 ФЗ-38 «не является ЛС» on БАД** — partially addressed via `art24_other` (the БАД-without-marker branch maps to `ART24_OTHER` / ч. 1 п. 9 ст. 24). Full coverage of ст. 25 in isolation is out of scope.
-3. **ст. 5 ч. 2 ФЗ-38 (некорректное сравнение)** — general advertising law, not pharma-specific. Intentionally not covered by any checker (FAS vs. ООО «Диафармедик Плюс» / Магорел, 2023, is wired as a clean control).
+- **Visual-layout violations (now covered for images):** `banner_geometry.py` checks disclaimer area percentage (≥ 5% for drugs, ≥ 10% for БАД) and WCAG contrast ratio (≥ 3.0) using OCR pixel bounding boxes. Plain-text cases cannot measure layout geometry.
+- **ст. 25 ФЗ-38 («не является ЛС» on БАД):** covered by `art25_supplements.py` (active when `DrugClass.BAD`).
+- **ст. 5 ФЗ-38 (сравнения / превосходная степень):** covered by `art5_comparisons.py`.
+- **ст. 18.1 ФЗ-38 (маркировка интернет-рекламы / `erid`):** covered by `art18_1_erir.py`.
+- Note: some existing historical clean controls in `fas_practice.jsonl` were written before Release 1 added `art5_comparisons`, `art25_supplements`, `art18_1_erir`, and `banner_geometry`; review expected rule sets during the Release 2 calibration run against your target RF/on-prem LLM.

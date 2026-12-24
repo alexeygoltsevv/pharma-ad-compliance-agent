@@ -1,15 +1,57 @@
 services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: pharma-compliance-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-pharma_compliance}
+      POSTGRES_USER: ${POSTGRES_USER:-pharma}
+      # Override POSTGRES_PASSWORD in .env for any shared or production deployment.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pharma}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pharma} -d ${POSTGRES_DB:-pharma_compliance}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
   pharma-compliance:
     build: .
     image: pharma-ad-compliance:latest
     container_name: pharma-compliance
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      - sh
+      - -c
+      - alembic upgrade head && exec uvicorn pharma_ad_compliance.server:app --host 0.0.0.0 --port 8501
     ports:
       - "127.0.0.1:${PHARMA_AD_PORT:-8501}:8501"
     env_file:
       - path: .env
         required: false
+    environment:
+      PHARMA_AD_AUTH_MODE: ${PHARMA_AD_AUTH_MODE:-rbac}
+      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-pharma}:${POSTGRES_PASSWORD:-pharma}@postgres:5432/${POSTGRES_DB:-pharma_compliance}}
     volumes:
       - ./case_law/approved_reports:/app/case_law/approved_reports
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/api/v1/health', timeout=3)",
+        ]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
     read_only: true
     cap_drop:
       - ALL
@@ -19,3 +61,6 @@ services:
       - /tmp:size=64m,mode=1777
       - /home/app/.cache:size=32m,mode=0755
     restart: unless-stopped
+
+volumes:
+  pgdata:

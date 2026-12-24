@@ -1,8 +1,11 @@
-"""CLI entrypoint — `compliance check|serve|eval ...` after `pip install -e .`."""
+"""CLI entrypoint — `compliance check|serve|eval|init-admin|seed-fas` after `pip install -e .`."""
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import os
+import re
 from enum import Enum
 from pathlib import Path
 
@@ -11,10 +14,21 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from sqlalchemy import func, select
 
 from .agents._llm import LLMOutputError, LLMUnavailableError
 from .agents.parser_agent import ParserInputError
+from .auth import hash_password
+from .db.models import KnowledgeEntry, Membership, Organization, User
+from .db.session import (
+    create_db_engine,
+    create_session_factory,
+    get_database_url,
+    init_schema,
+)
 from .pipeline import run_compliance
+from .rag import embeddings as rag_embeddings
+from .rag.retriever import EmbedFn, seed_fas_decisions
 from .renderers.export import (
     format_html_report,
     format_markdown_report,
@@ -198,6 +212,260 @@ def serve(
     )
 
 
+_CYRILLIC_TRANSLIT: dict[str, str] = {
+    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+    "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
+    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+}
+_NON_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def _slugify_org(name: str) -> str:
+    transliterated = "".join(_CYRILLIC_TRANSLIT.get(ch, ch) for ch in name.strip().lower())
+    slug = _NON_SLUG_RE.sub("-", transliterated).strip("-")[:120]
+    if slug:
+        return slug
+    digest = hashlib.sha256(name.strip().encode("utf-8")).hexdigest()[:12]
+    return f"org-{digest}"
+
+
+def _resolve_database_url(database_url: str | None) -> str:
+    if database_url is not None and database_url.strip():
+        return database_url.strip()
+    alt_url = os.environ.get("PHARMA_AD_DATABASE_URL", "").strip()
+    if alt_url:
+        return alt_url
+    return get_database_url()
+
+
+async def _bootstrap_admin(
+    *,
+    db_url: str,
+    org_name: str,
+    email: str,
+    password: str,
+    full_name: str,
+) -> dict[str, str]:
+    clean_org = org_name.strip()
+    clean_email = email.strip().lower()
+    clean_full_name = full_name.strip()
+    if not clean_org:
+        raise ValueError("Название организации (--org) не может быть пустым.")
+    if not clean_email or "@" not in clean_email:
+        raise ValueError("Укажите корректный email (--email).")
+    if not password.strip():
+        raise ValueError("Пароль (--password) не может быть пустым.")
+
+    slug = _slugify_org(clean_org)
+    engine = create_db_engine(db_url)
+    session_factory = create_session_factory(engine)
+    try:
+        if db_url.startswith("sqlite"):
+            await init_schema(engine)
+        async with session_factory() as session:
+            org_row = (
+                await session.execute(select(Organization).where(Organization.slug == slug))
+            ).scalar_one_or_none()
+            org_status = "existing"
+            if org_row is None:
+                org_row = Organization(name=clean_org, slug=slug)
+                session.add(org_row)
+                await session.flush()
+                org_status = "created"
+
+            user_row = (
+                await session.execute(select(User).where(User.email == clean_email))
+            ).scalar_one_or_none()
+            user_status = "existing"
+            if user_row is not None:
+                if user_row.org_id != org_row.id:
+                    raise ValueError(
+                        f"Пользователь {clean_email} уже привязан к другой организации."
+                    )
+            else:
+                user_row = User(
+                    org_id=org_row.id,
+                    email=clean_email,
+                    full_name=clean_full_name,
+                    password_hash=hash_password(password),
+                    is_active=True,
+                )
+                session.add(user_row)
+                await session.flush()
+                user_status = "created"
+
+            membership = (
+                await session.execute(
+                    select(Membership).where(
+                        Membership.user_id == user_row.id,
+                        Membership.org_id == org_row.id,
+                        Membership.brand_id.is_(None),
+                    )
+                )
+            ).scalar_one_or_none()
+            membership_status = "existing"
+            if membership is None:
+                membership = Membership(
+                    user_id=user_row.id,
+                    org_id=org_row.id,
+                    brand_id=None,
+                    role="admin",
+                )
+                session.add(membership)
+                await session.flush()
+                membership_status = "created"
+            elif membership.role != "admin":
+                membership.role = "admin"
+                await session.flush()
+                membership_status = "upgraded"
+
+            await session.commit()
+            return {
+                "org_id": str(org_row.id),
+                "org_name": org_row.name,
+                "org_slug": org_row.slug,
+                "org_status": org_status,
+                "user_id": str(user_row.id),
+                "email": user_row.email,
+                "user_status": user_status,
+                "membership_status": membership_status,
+            }
+    finally:
+        await engine.dispose()
+
+
+async def _seed_fas(
+    *,
+    db_url: str,
+    case_law_dir: Path | None,
+    no_embed: bool,
+) -> tuple[int, int, str]:
+    embed_configured = bool(
+        os.environ.get("PHARMA_AD_EMBED_BASE_URL", "").strip()
+        or os.environ.get("PHARMA_AD_LLM_BASE_URL", "").strip()
+    )
+    embed_fn: EmbedFn | None
+    if no_embed:
+        embed_fn = None
+        embed_mode = "disabled (--no-embed)"
+    elif embed_configured:
+        embed_fn = rag_embeddings.embed_texts
+        embed_mode = "enabled"
+    else:
+        embed_fn = None
+        embed_mode = "skipped (no PHARMA_AD_EMBED_BASE_URL / PHARMA_AD_LLM_BASE_URL)"
+
+    engine = create_db_engine(db_url)
+    session_factory = create_session_factory(engine)
+    try:
+        if db_url.startswith("sqlite"):
+            await init_schema(engine)
+        async with session_factory() as session:
+            inserted = await seed_fas_decisions(
+                session,
+                root=case_law_dir,
+                embed_fn=embed_fn,
+            )
+            await session.commit()
+            total = int(
+                (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(KnowledgeEntry)
+                        .where(
+                            KnowledgeEntry.scope == "global",
+                            KnowledgeEntry.source == "fas",
+                        )
+                    )
+                ).scalar_one()
+            )
+            return inserted, total, embed_mode
+    finally:
+        await engine.dispose()
+
+
+@app.command("init-admin")
+def init_admin(
+    org: str = typer.Option(..., "--org", help="Organization display name."),
+    email: str = typer.Option(..., "--email", help="Initial admin email address."),
+    password: str = typer.Option(
+        ...,
+        "--password",
+        hide_input=True,
+        help="Initial admin password (stored as Argon2id hash; never echoed).",
+    ),
+    full_name: str = typer.Option("", "--full-name", help="Optional admin full name."),
+    database_url: str | None = typer.Option(
+        None,
+        "--database-url",
+        help="Database URL override (defaults to PHARMA_AD_DATABASE_URL / DATABASE_URL).",
+    ),
+) -> None:
+    """Idempotently create the initial organization, admin user, and org-wide admin membership."""
+    try:
+        db_url = _resolve_database_url(database_url)
+        summary = asyncio.run(
+            _bootstrap_admin(
+                db_url=db_url,
+                org_name=org,
+                email=email,
+                password=password,
+                full_name=full_name,
+            )
+        )
+    except (RuntimeError, ValueError) as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[green]Admin bootstrap OK[/green]\n"
+        f"Organization: {escape(summary['org_name'])} "
+        f"(slug={escape(summary['org_slug'])}, status={summary['org_status']})\n"
+        f"Admin user: {escape(summary['email'])} "
+        f"(status={summary['user_status']}, role=admin, membership={summary['membership_status']})"
+    )
+
+
+@app.command("seed-fas")
+def seed_fas(
+    database_url: str | None = typer.Option(
+        None,
+        "--database-url",
+        help="Database URL override (defaults to PHARMA_AD_DATABASE_URL / DATABASE_URL).",
+    ),
+    case_law_dir: Path | None = typer.Option(
+        None,
+        "--case-law-dir",
+        help="Optional path to the case_law directory containing fas_decisions/*.md.",
+    ),
+    no_embed: bool = typer.Option(
+        False,
+        "--no-embed",
+        help="Skip embedding generation and store FAS decisions lexically only.",
+    ),
+) -> None:
+    """Idempotently index `case_law/fas_decisions/*.md` into global `knowledge_entries`."""
+    try:
+        db_url = _resolve_database_url(database_url)
+        inserted, total, embed_mode = asyncio.run(
+            _seed_fas(
+                db_url=db_url,
+                case_law_dir=case_law_dir,
+                no_embed=no_embed,
+            )
+        )
+    except (RuntimeError, ValueError) as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(
+        f"[green]FAS seed OK[/green]: inserted={inserted}, total_global_fas={total}, "
+        f"embeddings={escape(embed_mode)}"
+    )
+
+
 @app.command("eval")
 def eval_cmd(
     dataset: Path = typer.Option(
@@ -206,7 +474,7 @@ def eval_cmd(
         help="Directory with .jsonl files of {input, expected_rule_ids}",
     ),
 ) -> None:
-    """Run the regression dataset (LLM calls, GEMINI_API_KEY or Vertex ADC required)."""
+    """Run the regression dataset (LLM calls, PHARMA_AD_LLM_BASE_URL / PHARMA_AD_LLM_API_KEY required)."""
     files = sorted(dataset.glob("*.jsonl"))
     if not files:
         console.print(f"[yellow]No .jsonl files in {dataset}[/yellow]")

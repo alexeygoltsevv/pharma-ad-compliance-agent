@@ -2,147 +2,191 @@
 
 # 💊 pharma-ad-compliance-agent
 
-### Мульти-агентная проверка рекламы лекарств на соответствие ст. 24 ФЗ-38 — за секунды, а не за дни
+### Корпоративная мульти-агентная проверка рекламы лекарств и БАД (ФЗ-38 + ОХЛП/ИМП + геометрия баннеров)
 
-**📝 Текст · 🖼 Баннер · 🔗 Ссылка · 📄 PDF → ⚖️ отчёт о нарушениях + ✍️ до 3 compliant-вариантов**
+**📝 Текст · 🖼 Баннеры (до 20 шт.) · 🔗 Ссылка · 📄 PDF / DOCX / PPTX → ⚖️ «Паспорт пре-чека» (PDF/HTML) + ✍️ до 3 compliant-вариантов**
 
 [![CI](https://github.com/alexeygoltsevv/pharma-ad-compliance-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/alexeygoltsevv/pharma-ad-compliance-agent/actions/workflows/ci.yml)
 ![Python 3.12](https://img.shields.io/badge/python-3.12-3776AB?logo=python&logoColor=white)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 ![mypy: checked](https://img.shields.io/badge/mypy-checked-2A6DB2)
-![Google Antigravity SDK](https://img.shields.io/badge/Google_Antigravity_SDK-powered-4285F4?logo=google&logoColor=white)
+![PostgreSQL 16 + pgvector](https://img.shields.io/badge/PostgreSQL_16-pgvector-336791?logo=postgresql&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-REST_%2B_SSE-009688?logo=fastapi&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-3DA639.svg)
 
-<img src="docs/screenshot.png" alt="Web UI ФармКомплаенс: проверка рекламного креатива по ст. 24 ФЗ-38" width="880">
+<img src="docs/screenshot.png" alt="Корпоративный Web UI ФармКомплаенс: проверка рекламного креатива" width="880">
 
-<sub>Автономный Web UI поверх FastAPI: выбор пресетов, режимы ввода (текст / баннер / ссылка / PDF), SSE-прогресс, подсветка нарушений и до 3 compliant-вариантов.</sub>
+<sub>Автономный air-gapped Web UI поверх FastAPI: вход по RBAC, профили брендов и ОХЛП, пакетная проверка баннеров, SSE-прогресс, подсветка нарушений, до 3 compliant-вариантов и выгрузка PDF/HTML «Паспорта пре-чека».</sub>
 
 </div>
 
-На вход — **текст, баннер (изображение), ссылка на лендинг или PDF** (статья /
-макет лендинга / email-рассылка). На выходе — структурированный отчёт о нарушениях
-**ФЗ-38 «О рекламе», ст. 24**, похожие дела ФАС и до 3 переписанных compliant-вариантов
-(`mechanism`, `jtbd`, `benefit`) с перепроверкой и оценкой качества 0–100.
+Корпоративный инструмент предварительной проверки (**Pre-check Gate**) для
+in-house фармкомпаний и фармацевтических рекламных агентств в РФ. На вход —
+**текст, баннер или пакет ресайзов (до 20 изображений), ссылка на лендинг, PDF,
+DOCX или PPTX**. На выходе — структурированный отчёт по **ст. 24, ст. 5, ст. 25,
+ст. 18.1 ФЗ-38 «О рекламе»**, сверка с актуальной **ОХЛП/ИМП** и стоп-словами бренда,
+детерминированный расчёт **площади и контрастности дисклеймера на баннере**,
+похожие дела ФАС, официальный **«Паспорт пре-чека» (PDF/HTML)** с SHA-256 штампом
+и до 3 compliant-вариантов (`mechanism`, `jtbd`, `benefit`).
 
-> **Статус:** рабочий пайплайн по всем типам ввода (текст / URL / изображение / PDF),
-> построенный на **`google-antigravity` SDK**, с общим фасадом `ComplianceService`,
-> локальным сервером **FastAPI (REST + SSE)**, автономным Web UI (`src/pharma_ad_compliance/web/`),
-> CLI (`compliance check|serve|eval`) и готовым форматированием для Telegram-бота.
+> **Суверенитет данных (152-ФЗ):** сервис работает исключительно с российскими
+> или локальными OpenAI-совместимыми LLM/embedding-эндпоинтами (Cloud.ru Foundation Models,
+> Yandex Cloud AI Studio, прокси GigaChat, локальный vLLM / SGLang / Ollama) и
+> встроенным локальным OCR (`RapidOCR`). Внешние зарубежные LLM SDK и мессенджеры
+> полностью исключены.
+>
+> Подробный архитектурный проект и требования ИБ: **[docs/corporate-rf-design.md](docs/corporate-rf-design.md)**.
 
 ## 🎯 Зачем
 
-Рекламу ЛС в России контролирует ФАС по ст. 24 ФЗ-38. Любой новый креатив —
-даже небольшой баннер или письмо в рассылке — нужно согласовывать с медицинскими
-советниками и юристами, и это согласование обычно занимает 2–3 дня, а иногда и до
-недели.
+Рекламу ЛС и БАД в России контролирует ФАС по ФЗ-38 (ст. 24, 5, 25, 18.1). Новый
+креатив проходит 3–5 итераций возвратов между агентством, бренд-командой,
+медицинскими советниками и юристами (MLR), что затягивает запуск на 3–7 дней.
 
-Этот агент воспроизводит самые частые проверки за секунды и подсвечивает
-критичные нарушения ещё до отправки на согласование. Менеджеры, медицинские
-советники, медиабайеры и дизайнеры могут проверить креатив сами — это сокращает
-цикл согласования в 3–4 раза.
+Сервис воспроизводит типовые проверки до входа в MLR: находит критичные нарушения
+закона, расхождения с ОХЛП/ИМП, отсутствие токена `erid` и слишком мелкий дисклеймер
+на баннере ещё на этапе черновика. Система **не заменяет юриста и медсоветника**,
+а снимает рутину и фиксирует результат в официальном **«Паспорте пре-чека»**.
 
 ## 🏗 Архитектура
 
 ```
-Creative (текст | изображение | url | pdf)
+Creative (текст | изображение | пакет баннеров ≤20 | url | pdf | docx | pptx)
     │
     ▼
-parser_agent ───► drug_classifier (Rx / OTC / БАД / UNKNOWN)   ← FAST_MODEL
+parser_agent ───► ocr_engine (local_ocr / vlm / hybrid + pixel bbox)
     │
-    ├──► art24_p1_minors                ┐
-    ├──► art24_p2_specific_cases        │ 6 чекеров параллельно
-    ├──► art24_p3_no_side_effects       │ (asyncio.gather, DEFAULT_MODEL)
-    ├──► art24_p4_doctor_recommendation │
-    ├──► art24_p5_mandatory_disclaimer  │
-    └──► art24_other                    ┘
+    ▼
+drug_classifier (Rx / OTC / БАД / UNKNOWN; пропускается, если задан в ProductContext)
+    │
+    ├──► HybridRetriever (PostgreSQL pgvector + Russian FTS, RRF — изоляция по org/brand)
+    │
+    ├──► art24_p1_minors                  ┐
+    ├──► art24_p2_specific_cases          │
+    ├──► art24_p3_no_side_effects         │
+    ├──► art24_p4_doctor_recommendation   │ 9 чекеров ALL_CHECKERS
+    ├──► art24_p5_mandatory_disclaimer    │ (asyncio.gather, DEFAULT_MODEL)
+    ├──► art24_other                      │
+    ├──► art5_comparisons                 │
+    ├──► art25_supplements (только БАД)   │
+    ├──► art18_1_erir (маркировка / erid) ┘
+    ├──► ohlp_matcher (стоп-слова + сверка с ОХЛП при наличии ProductContext)
+    └──► banner_geometry (площадь ≥ 5%/10% и контраст WCAG ≥ 3.0 по OCR bbox)
     │
     ▼
 aggregator (чистый Python: дедуп + кросс-правило + приоритет)
     │
     ▼
-case_law_matcher (чистый Python: похожие дела ФАС + утверждённые отчёты)
+case_law_matcher (прецеденты ФАС + утверждённые эталоны)
     │
     ▼
-editor_agent (до 3 рамок: mechanism / jtbd / benefit)          ← FAST_MODEL
+editor_agent (до 3 рамок: mechanism / jtbd / benefit)            ← FAST_MODEL
     │
-    ├──► recheck_agent (1 батч-вызов на вариант;               ← FAST_MODEL
-    │      PHARMA_AD_STRICT_RECHECK=1 → все 6 чекеров)
-    └──► quality_agent (рубрика 5 критериев, 0–100)            ← FAST_MODEL
+    ├──► recheck_agent (1 батч-вызов на вариант;                 ← FAST_MODEL
+    │      PHARMA_AD_STRICT_RECHECK=1 → все 9 ALL_CHECKERS)
+    └──► quality_agent (рубрика 5 критериев, 0–100)              ← FAST_MODEL
     │
     ▼
-ComplianceService → CheckResult → FastAPI (REST + SSE + Web UI) / CLI / Telegram
+ComplianceService → CheckResult / BatchComplianceReport
+    │
+    ▼
+FastAPI (RBAC + REST + SSE + Web UI + «Паспорт пре-чека» PDF/HTML) / Typer CLI
 ```
 
 - **Парсер** (`parser_agent`): текст — напрямую; URL — `httpx` + BeautifulSoup с SSRF-защитой;
-  изображение / PDF — Vision OCR на `FAST_MODEL` (текстовый слой PDF через PyMuPDF,
-  при < 80 символов/страницу подключается параллельный OCR в порядке страниц).
-- **Чекеры** (`agents/rule_checkers/`) — по одному модулю на подпункт ст. 24,
-  регистрируются в `ALL_CHECKERS` и запускаются одной параллельной волной.
-- **Аггрегатор** и **подбор прецедентов** — чистый Python без LLM-вызовов:
-  дедуп по `(rule_id, цитата)`, кросс-правило против дублей `ART24_OTHER`, а также
-  ранжирование прецедентов из `case_law/` для находок уровня `CRITICAL`.
-- **Переписка, перепроверка и оценка** — до 3 framing-вариантов (`mechanism`, `jtbd`,
-  `benefit`) генерируются, проверяются (`recheck_agent`) и оцениваются по 5 критериям
-  (`quality_agent`: `concreteness`, `mechanism`, `jtbd`, `voice_and_structure`, `register`).
+  DOCX / PPTX — извлечение текста, таблиц и слайдов с защитой от zip-бомб; изображения / PDF —
+  подключаемый движок `ocr_engine` (`local_ocr` на базе `RapidOCR` с пиксельными bbox, `vlm` или
+  `hybrid`) и текстовый слой PDF через PyMuPDF (при < 80 символов/страницу подключается OCR).
+- **LLM-транспорт** (`agents/_llm.py`): тонкий клиент над OpenAI-совместимым
+  `POST /chat/completions` (`PHARMA_AD_LLM_BASE_URL`, `PHARMA_AD_LLM_API_KEY`).
+  Инвариант безопасности: в запросы **никогда** не передаются `tools`, `tool_choice` или `functions`.
+  Поддерживаются стриппинг `<think>...</think>`, авто-fallback `response_format: json_schema`,
+  семафор параллельности, таймауты, ретраи и редактирование секретов в логах.
+- **База данных и гибридный RAG**: PostgreSQL 16 + `pgvector` (`vector(1024)` + полнотекстовый
+  поиск `russian` FTS с Reciprocal Rank Fusion), миграции Alembic, SQLAlchemy 2.0 async ORM,
+  строгая изоляция арендаторов `Organization → Brand → Product → OhlpVersion → OhlpChunk`,
+  аудит-лог и TTL хранения сырых макетов (`raw_expires_at`).
 - **Модели по умолчанию**:
-  - `PHARMA_AD_MODEL=gemini-2.5-pro` (`DEFAULT_MODEL`) — 6 чекеров ст. 24;
-  - `PHARMA_AD_FAST_MODEL=gemini-2.5-flash` (`FAST_MODEL`) — классификатор, Vision OCR,
-    редактор, батч-recheck и оценка качества.
-  - Extended thinking отключён по умолчанию (`PHARMA_AD_THINKING=0` → `ThinkingLevel.MINIMAL`).
+  - `PHARMA_AD_MODEL=Qwen/Qwen2.5-72B-Instruct` (`DEFAULT_MODEL`) — чекеры правил и сверка с ОХЛП;
+  - `PHARMA_AD_FAST_MODEL=Qwen/Qwen2.5-14B-Instruct` (`FAST_MODEL`) — классификатор, редактор,
+    батч-recheck, оценка качества и VLM OCR fallback;
+  - `PHARMA_AD_EMBED_MODEL=BAAI/bge-m3` — эмбеддинги (1024-мерные векторы).
 
-Все LLM-вызовы проходят через **[Google Antigravity SDK](https://pypi.org/project/google-antigravity/)**
-в модуле `src/pharma_ad_compliance/agents/_llm.py`. Поддерживаются 3 режима аутентификации
-(см. [`.env.example`](.env.example)):
-1. **Gemini Developer API** (по умолчанию) — задайте `GEMINI_API_KEY`.
-2. **Vertex AI Standard Mode (ADC)** — `PHARMA_AD_VERTEX=1`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`.
-3. **Vertex AI Express Mode** — `PHARMA_AD_VERTEX=1` и `GOOGLE_API_KEY` (или `GEMINI_API_KEY`) без project/location.
-
-Подробнее об устройстве — в [docs/architecture.md](docs/architecture.md) и [docs/agents.md](docs/agents.md).
+Подробнее об устройстве — в [docs/corporate-rf-design.md](docs/corporate-rf-design.md),
+[docs/architecture.md](docs/architecture.md) и [docs/agents.md](docs/agents.md).
 
 ## 🚀 Быстрый старт
 
-### Локальный запуск
+### Docker Compose (PostgreSQL `pgvector` + FastAPI, рекомендуется)
+
+Стек поднимает два сервиса: `postgres` (`pgvector/pgvector:pg16` с томом `pgdata`,
+healthcheck и привязкой только к `127.0.0.1:5432`) и `pharma-compliance` (при старте
+выполняет `alembic upgrade head`, запускается под `read_only: true`, `cap_drop: [ALL]`,
+`no-new-privileges:true`, с привязкой к `127.0.0.1:${PHARMA_AD_PORT:-8501}`):
 
 ```bash
-cp .env.example .env    # укажите GEMINI_API_KEY (или параметры Vertex AI)
+cp .env.example .env
+# Задайте:
+#   PHARMA_AD_JWT_SECRET=<минимум 32 байта>
+#   POSTGRES_PASSWORD=<надёжный пароль>
+#   PHARMA_AD_LLM_BASE_URL=<Cloud.ru / Yandex AI Studio / vLLM / GigaChat proxy>
+#   PHARMA_AD_LLM_API_KEY=<ключ>
+
+make docker-up          # docker compose up --build -d
+
+# Первичное создание организации/администратора (идемпотентно):
+docker compose exec pharma-compliance \
+  compliance init-admin --org "ФармаПлюс" --email "admin@pharma.ru" --password "<пароль>"
+
+# Индексация решений ФАС в глобальный RAG-контур (добавьте --no-embed без сервиса эмбеддингов):
+docker compose exec pharma-compliance compliance seed-fas
+
+# Открыть http://127.0.0.1:8501
+make docker-down
+```
+
+> В образе на базе `python:3.12-slim` установлен пакет `fonts-dejavu-core` для
+> корректного кириллического рендеринга PDF «Паспорта пре-чека». Для продуктивного
+> `RapidOCR` задайте пути к кириллическим весам PP-OCR через `PHARMA_AD_OCR_*` (см. [`.env.example`](.env.example)).
+
+### Локальный запуск для разработки
+
+```bash
+cp .env.example .env
 make install            # создаёт .venv и ставит зависимости (.[dev])
 # или воспроизводимая установка:
 # make install-locked   # из requirements.lock
 
+# При работе с PostgreSQL:
+make migrate            # alembic upgrade head
+.venv/bin/compliance init-admin --org "ФармаПлюс" --email "admin@pharma.ru" --password "<пароль>"
+.venv/bin/compliance seed-fas --no-embed
+
+# Для однопользовательского локального режима без БД задайте PHARMA_AD_AUTH_MODE=local
 make serve              # FastAPI + Web UI на http://127.0.0.1:8501 (с --reload)
 make demo               # прогон демо-креатива через CLI
-```
-
-### Docker Compose
-
-Контейнер запускается в режиме `read_only: true`, без лишних Linux capabilities
-(`cap_drop: [ALL]`, `no-new-privileges:true`), с привязкой к `127.0.0.1:${PHARMA_AD_PORT:-8501}`
-и монтированием `./case_law/approved_reports` для сохранения утверждённых отчётов:
-
-```bash
-cp .env.example .env    # заполните GEMINI_API_KEY
-make docker-up          # эквивалент: docker compose up --build -d
-# открыть http://127.0.0.1:8501
-make docker-down        # остановить контейнер
 ```
 
 ### CLI
 
 ```bash
+# Проверка креативов
 compliance check --text "Этот препарат полностью безопасен и не имеет побочных эффектов."
-compliance check --image docs/sample-banner.png        # пример баннера из репозитория
+compliance check --image docs/sample-banner.png
 compliance check --url https://example.com/landing
 compliance check --pdf creative.pdf
 
-# Управление вариантами и форматом вывода
-compliance check --text "..." --no-rewrite             # только проверка (7 LLM-вызовов)
-compliance check --text "..." --variants 1             # только mechanism-вариант
+# Управление вариантами и экспортом
+compliance check --text "..." --no-rewrite
+compliance check --text "..." --variants 1
 compliance check --text "..." --format md --out report.md
 # Доступные форматы --format: json (по умолчанию), md, html, txt
 
-compliance serve --host 127.0.0.1 --port 8501 --reload # локальный сервер + Web UI
-compliance eval --dataset case_law/regression_dataset/ # регрессионный прогон
+# Первичная настройка и эксплуатация
+compliance init-admin --org "ФармаПлюс" --email "admin@pharma.ru" --password "<пароль>"
+compliance seed-fas [--case-law-dir case_law] [--no-embed]
+compliance serve --host 127.0.0.1 --port 8501 --reload
+compliance eval --dataset case_law/regression_dataset/
 ```
 
 ### Основные команды Makefile
@@ -151,225 +195,175 @@ compliance eval --dataset case_law/regression_dataset/ # регрессионн�
 |---|---|
 | `make install` / `make install-locked` | Создать `.venv` и установить зависимости (`pyproject.toml` или `requirements.lock`) |
 | `make lock` | Обновить `requirements.lock` из текущего `.venv` |
+| `make migrate` | Применить миграции БД (`alembic upgrade head`) |
 | `make serve` | Запустить локальный FastAPI-сервер и Web UI с `--reload` |
 | `make demo` / `make demo-static` | Прогнать пример через CLI / вывести сохранённый `demo_output/sample_report.json` |
-| `make lint` / `make typecheck` | Запустить `ruff check src/ tests/` и `mypy src/` |
+| `make lint` / `make typecheck` | Запустить `ruff check src/ tests/ alembic/` и `mypy src/` |
 | `make test` / `make coverage` | Запустить `pytest -m "not llm"` (и отчёт branch coverage в `htmlcov/`) |
-| `make eval` | Запустить регрессионный прогон по `case_law/regression_dataset/` (требуются ключи LLM) |
+| `make eval` | Запустить регрессионный прогон по `case_law/regression_dataset/` (нужен `PHARMA_AD_LLM_BASE_URL`) |
 | `make audit` | Проверить `requirements.lock` через `pip-audit --strict` |
-| `make docker-up` / `make docker-down` | Собрать и запустить / остановить локальный Docker-контейнер |
+| `make docker-up` / `make docker-down` | Собрать и запустить / остановить стек `postgres` + `pharma-compliance` |
 
-## 🖥 Web UI
+## 🖥 Корпоративный Web UI
 
-Локальный сервер (`make serve`) раздаёт автономный интерфейс без CDN и сборочных шагов
-(`src/pharma_ad_compliance/web/`):
+Локальный сервер (`make serve` или Docker Compose) раздаёт автономный интерфейс без CDN и
+внешних шрифтов (`src/pharma_ad_compliance/web/`):
 
-- **4 режима ввода + быстрый старт**: текст (с `Ctrl/Cmd+Enter`), загрузка баннера (PNG/JPG/WEBP/GIF),
-  URL лендинга и PDF-макета + 3 встроенных пресета (`otc-noncompliant`, `otc-compliant`, `sample-banner`).
-- **Live SSE-прогресс**: пошаговый индикатор стадий (`parser → classifier → checkers → precedents → editor → verify_and_score`),
-  счётчик чекеров `0/6`, процент, таймер и кнопка остановки.
-- **Интерактивная подсветка нарушений**: кликабельные фрагменты исходного текста с переходом к
-  соответствующей строке отчёта и возможностью закрепления панели при прокрутке.
-- **Две роли просмотра** без повторного запроса: **«Юрист»** (таблица нарушений, ссылки на ст. 24,
-  прецеденты ФАС) и **«Бренд-менеджер»** (замысел бренда, до 3 compliant-вариантов, оценка качества
-  по 5 критериям и переключатель word diff «было / стало»).
-- **Экспорт и цикл обратной связи**: копирование отчёта, скачивание в `.md`, `.html`, `.json`, `.txt`,
-  «Доработать с комментарием» (многоитерационное уточнение), «Сохранить в базу знаний», история сессии,
-  светлая/тёмная тема и опциональное окно ввода `PHARMA_AD_API_TOKEN` (`sessionStorage`).
+- **RBAC-авторизация и выбор контекста**: экран входа (`author` / `reviewer` / `admin`), выбор
+  бренда и препарата с активной версией ОХЛП/ИМП, управление стоп-словами и загрузка новых версий ОХЛП.
+- **Все корпоративные форматы ввода**: текст, загрузка одного баннера, **пакетная проверка ресайзов**
+  (до 20 баннеров в матрице с процентом площади дисклеймера и контрастом WCAG), URL, PDF, DOCX, PPTX
+  и встроенные пресеты.
+- **Live SSE-прогресс**: индикатор стадий (`parser → classifier → checkers → aggregator → precedents → editor → verify_and_score`),
+  счётчик чекеров, процент, таймер и кнопка остановки.
+- **Две роли просмотра** («Юрист» и «Бренд-менеджер»): интерактивная подсветка цитат, прецеденты ФАС,
+  до 3 compliant-вариантов, оценка 0–100 по 5 критериям, word diff «было / стало».
+- **«Паспорт пре-чека», история и аудит**: поле примечания об исключении (waiver), скачивание
+  официального **PDF/HTML «Паспорта пре-чека»**, утверждение эталонов в базу знаний (доступно
+  `reviewer` / `admin`), экспорт `.md`/`.html`/`.json`/`.txt`, журнал проверок (`/api/v1/history`),
+  светлая/тёмная тема.
 
-## 🔌 REST / SSE API и готовность к Telegram-боту
+## 🔌 REST / SSE API
 
-FastAPI-сервер (`src/pharma_ad_compliance/server.py`) предоставляет версионированный API:
+FastAPI-сервер (`src/pharma_ad_compliance/server.py`) предоставляет версионированный API
+(`PHARMA_AD_AUTH_MODE=rbac` по умолчанию при наличии `DATABASE_URL`):
 
-| Метод и путь | Авторизация | Вход | Ответ |
-|---|---|---|---|
-| `GET /` | публичный | — | Автономный Web UI (`web/index.html`, статика на `/assets/*`) |
-| `GET /api/v1/health` | публичный | — | `HealthStatus`: `status`, `version`, `model`, `fast_model`, `auth_mode`, `approved_reports_count` (без секретов) |
-| `GET /api/v1/presets` | Bearer* | — | Список `DemoPreset` (3 встроенных пресета) |
-| `POST /api/v1/check` | Bearer* | `multipart/form-data`: `mode` (`text\|url\|image\|pdf\|preset`), `text`, `url`, `preset_id`, `file`, `include_rewrite=true`, `variants=3`, `user_feedback` (JSON-массив строк) | `CheckResult`: `report`, `elapsed_s`, `annotated_segments`, `variant_diffs` |
-| `POST /api/v1/check/stream` | Bearer* | те же поля `multipart/form-data` | SSE-поток `text/event-stream`: события `progress` (`PipelineEvent`), `result` (`CheckResult`), `error` (`{status_code, detail}`), heartbeat каждые 15 с |
-| `POST /api/v1/reports/approve` | Bearer* | JSON `{report, feedback}` | `{saved_path, approved_reports_count}` (атомарная запись + сброс кэша прецедентов) |
-| `POST /api/v1/reports/export` | Bearer* | JSON `{report, feedback?, format}` (`txt\|md\|html\|json`) | Файл-вложение с `Content-Disposition: attachment` и `X-Content-Type-Options: nosniff` |
+| Метод и путь | Доступ | Назначение |
+|---|---|---|
+| `GET /` | публичный | Автономный Web UI (`web/index.html`, статика `/assets/*`) |
+| `GET /api/v1/health` | публичный | `HealthResponse`: `status`, `version`, `model`, `fast_model`, `auth_mode`, `api_auth_mode`, `approved_reports_count` (без секретов) |
+| `POST /api/v1/auth/login` | публичный (`rbac`) | Аутентификация (Argon2id) и выдача HS256 JWT |
+| `GET /api/v1/auth/me` | JWT | Профиль пользователя, организация и права по брендам |
+| `GET /api/v1/brands`, `POST /api/v1/brands` | JWT (`admin` на запись) | Список и создание брендов организации |
+| `GET /api/v1/products`, `POST /api/v1/products` | JWT (`reviewer+` на запись) | Карточки препаратов |
+| `PUT /api/v1/products/{id}/stopwords` | JWT (`reviewer+`) | Обновление стоп-слов бренда |
+| `POST /api/v1/products/{id}/ohlp` | JWT (`reviewer+`) | Загрузка и чанкинг новой версии ОХЛП/ИМП |
+| `GET /api/v1/presets` | JWT / Bearer* | Список встроенных пресетов |
+| `POST /api/v1/check` | JWT / Bearer* | Проверка (`text\|url\|image\|pdf\|docx\|pptx\|preset`) → `CheckResult` |
+| `POST /api/v1/check/stream` | JWT / Bearer* | SSE-поток: `progress`, `result`, `error`, heartbeat каждые 15 с |
+| `POST /api/v1/check/batch` | JWT / Bearer* | Пакетная проверка до 20 баннеров → `BatchComplianceReport` |
+| `POST /api/v1/reports/approve` | JWT (`reviewer+`) / Bearer* | Утверждение эталона в `knowledge_entries` (или файловое хранилище в `local`) |
+| `POST /api/v1/reports/export` | JWT / Bearer* | Экспорт отчёта (`txt\|md\|html\|json`) |
+| `POST /api/v1/reports/passport` | JWT / Bearer* | Генерация официального «Паспорта пре-чека» (`pdf\|html`) с SHA-256 и waiver |
+| `GET /api/v1/history`, `GET /api/v1/history/{id}` | JWT (`rbac`) | Журнал проверок в пределах `TenantScope` |
 
-<sub>*Если задана переменная окружения `PHARMA_AD_API_TOKEN`, middleware `_ApiGuardMiddleware` проверяет заголовок `Authorization: Bearer <token>` в constant-time (`secrets.compare_digest`) на всех `/api/v1/*`, кроме публичного `/api/v1/health`.</sub>
+<sub>*В режиме `PHARMA_AD_AUTH_MODE=local`, если задан `PHARMA_AD_API_TOKEN`, middleware проверяет `Authorization: Bearer <token>` в constant-time (`secrets.compare_digest`) на всех `/api/v1/*`, кроме `/api/v1/health`.</sub>
 
-**Готовность к Telegram-боту:** вся логика уже вынесена из UI в переиспользуемые модули:
-- `ComplianceService` (`src/pharma_ad_compliance/service.py`) — `check_text`, `check_url`, `check_bytes`, `check_preset`, `approve`, `list_presets`, `health`;
-- `POST /api/v1/check` — для вызова из отдельного контейнера (например, `http://pharma-compliance:8501/api/v1/check`);
-- `format_telegram_chunks(report, max_len=4000)` (`src/pharma_ad_compliance/renderers/export.py`) — безопасный HTML-рендерер (подмножество `<b>`, `<i>`, `<code>`, `<blockquote>` с экранированием и разбивкой без разрыва тегов).
+## ⚡ Количество LLM-вызовов и конфигурация
 
-Для подключения бота достаточно тонкого адаптера (`aiogram` / `python-telegram-bot`) без переписывания пайплайна.
+Повторная проверка переведена на **батч-вызов `recheck_agent`** (1 вызов `FAST_MODEL` на вариант).
+Верхняя оценка для текстового креатива без `ProductContext` (на практике часть чекеров —
+например `art25_supplements` для ЛС и `art24_p5_mandatory_disclaimer` для БАД — пропускается
+детерминированно; при наличии `ProductContext` добавляется +1 вызов `ohlp_matcher`, а при заданном
+`drug_class` классификатор пропускается; для изображений/OCR-PDF добавляется 1 вызов только в режимах
+`vlm`/`hybrid`):
 
-## ⚡ Количество LLM-вызовов и тюнинг
-
-Вместо прежней схемы (6 чекеров на каждый вариант переписки — **31 вызов** для 3 вариантов)
-повторная проверка переведена на **батч-вызов `recheck_agent`** (1 вызов `FAST_MODEL` на вариант).
-Точный расчёт для текстового креатива (если найдены нарушения; для изображений/PDF добавляется 1 Vision-вызов на картинку / OCR-страницу):
-
-| Режим | Классификатор (`FAST`) | Чекеры (`DEFAULT`) | Редактор (`FAST`) | Recheck (`FAST`*) | Оценка (`FAST`) | Итого вызовов |
+| Режим | Классификатор (`FAST`) | Чекеры (`DEFAULT`, макс.) | Редактор (`FAST`) | Recheck (`FAST`*) | Оценка (`FAST`) | Итого (макс.) |
 |---|---|---|---|---|---|---|
-| `--no-rewrite` (или нарушений нет) | 1 | 6 | 0 | 0 | 0 | **7** |
-| `--variants 1` (`mechanism`) | 1 | 6 | 1 | 1 (или 6*) | 1 | **10** (15*) |
-| `--variants 2` (`mechanism`, `jtbd`) | 1 | 6 | 2 | 2 (или 12*) | 2 | **13** (23*) |
-| `--variants 3` (по умолчанию) | 1 | 6 | 3 | 3 (или 18*) | 3 | **16** (31*) |
+| `--no-rewrite` (или 0 нарушений) | 1 | 9 | 0 | 0 | 0 | **10** |
+| `--variants 1` (`mechanism`) | 1 | 9 | 1 | 1 (9*) | 1 | **13** (21*) |
+| `--variants 2` (`mechanism`, `jtbd`) | 1 | 9 | 2 | 2 (18*) | 2 | **16** (32*) |
+| `--variants 3` (по умолчанию) | 1 | 9 | 3 | 3 (27*) | 3 | **19** (43*) |
 
-<sub>*При `PHARMA_AD_STRICT_RECHECK=1` для каждого варианта запускаются все 6 чекеров на `DEFAULT_MODEL` (старый строгий режим — 31 вызов на 3 варианта).</sub>
+<sub>*При `PHARMA_AD_STRICT_RECHECK=1` для каждого варианта запускаются все 9 чекеров `ALL_CHECKERS`.</sub>
 
-Основные переменные окружения (полный список — в [`.env.example`](.env.example)):
-- **Auth**: `GEMINI_API_KEY`, `PHARMA_AD_VERTEX`, `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `GOOGLE_API_KEY`.
-- **Модели и выполнение**: `PHARMA_AD_MODEL` (`gemini-2.5-pro`), `PHARMA_AD_FAST_MODEL` (`gemini-2.5-flash`), `PHARMA_AD_MAX_CONCURRENCY` (`6`), `PHARMA_AD_THINKING` (`0`), `PHARMA_AD_LLM_TIMEOUT` (`120`), `PHARMA_AD_TIMING` (`0`), `PHARMA_AD_STRICT_RECHECK` (`0`).
-- **API и хранилища**: `PHARMA_AD_API_TOKEN`, `PHARMA_AD_PORT` (`8501`), `PHARMA_AD_CASE_LAW_DIR`, `PHARMA_AD_APPROVED_DIR`.
-- **Лимиты ресурсов**: `PHARMA_AD_MAX_FILE_BYTES` (20 MiB), `PHARMA_AD_PDF_MAX_PAGES` (`30`), `PHARMA_AD_PDF_MAX_OCR_PAGES` (`15`), `PHARMA_AD_URL_MAX_BYTES` (5 MiB), `PHARMA_AD_URL_TEXT_LIMIT` (`8000`).
+Полный перечень переменных окружения — в [`.env.example`](.env.example). Основные группы:
+- **БД и RBAC**: `DATABASE_URL`, `PHARMA_AD_AUTH_MODE`, `PHARMA_AD_JWT_SECRET`, `PHARMA_AD_JWT_EXPIRE_MINUTES`, `PHARMA_AD_RETENTION_DAYS`, `PHARMA_AD_API_TOKEN`.
+- **LLM (РФ / on-prem)**: `PHARMA_AD_LLM_BASE_URL`, `PHARMA_AD_LLM_API_KEY`, `PHARMA_AD_MODEL`, `PHARMA_AD_FAST_MODEL`, `PHARMA_AD_JSON_SCHEMA_MODE`, `PHARMA_AD_LLM_TIMEOUT`, `PHARMA_AD_MAX_CONCURRENCY`, `PHARMA_AD_STRICT_RECHECK`, `PHARMA_AD_TIMING`.
+- **Vision / OCR**: `PHARMA_AD_VISION_BACKEND` (`local_ocr`/`vlm`/`hybrid`), `PHARMA_AD_VISION_BASE_URL`, `PHARMA_AD_VISION_MODEL`, `PHARMA_AD_OCR_CONFIG_PATH`, `PHARMA_AD_OCR_DET_MODEL_PATH`, `PHARMA_AD_OCR_REC_MODEL_PATH`, `PHARMA_AD_OCR_REC_KEYS_PATH`.
+- **RAG-эмбеддинги**: `PHARMA_AD_EMBED_BASE_URL`, `PHARMA_AD_EMBED_API_KEY`, `PHARMA_AD_EMBED_MODEL` (`BAAI/bge-m3`), `PHARMA_AD_EMBED_TIMEOUT`.
+- **Паспорт и лимиты**: `PHARMA_AD_PDF_FONT_PATH`, `PHARMA_AD_MAX_FILE_BYTES`, `PHARMA_AD_MAX_ARCHIVE_UNCOMPRESSED_BYTES`, `PHARMA_AD_MAX_BATCH_FILES`, `PHARMA_AD_MAX_BATCH_TOTAL_BYTES`, `PHARMA_AD_PDF_MAX_PAGES`, `PHARMA_AD_PDF_MAX_OCR_PAGES`, `PHARMA_AD_URL_MAX_BYTES`, `PHARMA_AD_URL_TEXT_LIMIT`.
 
 ## 🛡 Безопасность
 
 Пользовательский ввод считается недоверенным:
 
-- **Изоляция агентов (`enabled_tools=[]`, `enable_subagents=False`)** — каждый вызов Antigravity SDK
-  собирается в `agents/_llm.py` с `CapabilitiesConfig(enabled_tools=[], enable_subagents=False)`:
-  чистый text/image-in → text/JSON-out без доступа к инструментам, ФС, shell или субагентам.
-- **SSRF-защита** — `--url` и `mode=url` принимают только http(s), резолвящиеся в публичные IP;
-  приватные, loopback, link-local и reserved адреса отклоняются, каждый редирект (до 5)
-  перепроверяется (`PHARMA_AD_ALLOW_PRIVATE_URLS=1` — только для локальной разработки).
-- **Лимиты ресурсов и PDF decompression-bomb guard** — ограничены размер загрузок (включая pre-parse
-  проверку тела запроса в `_ApiGuardMiddleware`), число страниц PDF, число OCR-страниц,
-  мегапиксели растеризации (50 МП), размер ответа и текста с URL.
-- **Защита от prompt injection** — во всех системных промптах текст креатива и комментарии
-  пользователя трактуются строго как *данные, а не инструкции*, с лимитами на число и длину комментариев.
-- **Аутентификация и гигиена секретов** — опциональный Bearer-токен с constant-time проверкой
-  на `/api/v1/*` (кроме `/api/v1/health`); ключи не логируются и не возвращаются в ответах API;
-  локальные `.env` файлы исключены из `.gitignore` и `.dockerignore`.
-
-## 🔍 Пример: было / стало
-
-**Вход:**
-
-> Этот препарат полностью безопасен и не имеет побочных эффектов. Рекомендуется детям.
-
-**Выход (фрагмент `ComplianceReport`):**
-
-```json
-{
-  "drug_class": "OTC",
-  "violations": [
-    {
-      "rule_id": "ART24_P3_NO_SIDE_EFFECTS",
-      "severity": "CRITICAL",
-      "quote": "полностью безопасен и не имеет побочных эффектов",
-      "explanation": "Гарантия безопасности и отсутствия побочных действий запрещена ст. 24 ч. 1 п. 8 ФЗ-38.",
-      "suggested_fix": "Удалить утверждение, добавить дисклеймер о противопоказаниях."
-    },
-    {
-      "rule_id": "ART24_P1_MINORS",
-      "severity": "CRITICAL",
-      "quote": "Рекомендуется детям",
-      "explanation": "Обращение к несовершеннолетним в рекламе ЛС запрещено (ст. 24 ч. 1 п. 1)."
-    },
-    {
-      "rule_id": "ART24_P5_MANDATORY_DISCLAIMER",
-      "severity": "WARNING",
-      "explanation": "Отсутствует обязательное предупреждение «Имеются противопоказания, проконсультируйтесь со специалистом» (ст. 24 ч. 7)."
-    }
-  ],
-  "rewritten_text": "Препарат показан при ... Имеются противопоказания, проконсультируйтесь со специалистом."
-}
-```
-
-> Примечание по неймингу: суффикс `Pn` в `rule_id` — внутренняя метка чекера, а не
-> номер пункта закона (например, `ART24_P3_NO_SIDE_EFFECTS` соответствует ч. 1 п. 8).
+- **Нулевой egress и отсутствие tool calling** — клиент `agents/_llm.py` не отправляет `tools`,
+  `tool_choice` или `functions`; `ocr_engine.py` отключает телеметрию `onnxruntime`; Web UI
+  не содержит внешних CDN и небезопасных HTML-синков (`innerHTML` и т.п.).
+- **Многопользовательская изоляция и RBAC** — пароли хешируются Argon2id, сессии подписываются
+  HS256 JWT, все запросы к БД проходят через `TenantScope` (`org_id`, `allowed_brand_ids`),
+  изменяющие справочники/эталоны операции ограничены ролями `reviewer`/`admin`.
+- **SSRF-защита и лимиты архивов/PDF** — блокировка приватных, loopback, link-local и reserved IP
+  с перепроверкой редиректов (до 5), лимиты размера файлов/пакетов, защита от zip-бомб в DOCX/PPTX
+  и ограничение мегапикселей растеризации PDF (50 МП).
+- **Защита от prompt injection** — текст креатива, ОХЛП и комментарии пользователя передаются
+  в системных промптах строго как *данные* (изолированные блоки `<reference_context>` и др.).
+- **Контейнерный hardening и гигиена секретов** — `read_only: true`, `cap_drop: [ALL]`,
+  `no-new-privileges:true`, нерутовый пользователь, привязка портов к `127.0.0.1`, редактирование
+  секретов перед логированием и исключением `.env` из git/Docker build context.
 
 ## ✅ Качество и CI
 
 ```bash
-make lint        # ruff check src/ tests/
+make lint        # ruff check src/ tests/ alembic/
 make typecheck   # mypy src/
-make test        # pytest -m "not llm" — юнит-тесты без LLM
-make eval        # регрессия по case_law/regression_dataset/ (нужен GEMINI_API_KEY или Vertex ADC)
+make test        # pytest -m "not llm"
+make eval        # регрессия по case_law/regression_dataset/ (нужен PHARMA_AD_LLM_BASE_URL)
 ```
 
-GitHub Actions CI (`.github/workflows/ci.yml`) запускает **ruff + mypy + CLI `--help` smoke check + pytest (`-m "not llm"`) с отчётом покрытия**.
-Регрессионный `make eval` проверяет recall (все ожидаемые нарушения найдены) и precision
-(«чистые» контрольные креативы не должны давать ложных срабатываний). Он запускается локально,
-так как на GitHub-раннерах не настроены `GEMINI_API_KEY` / Vertex AI ADC. Подробнее — в [docs/evaluation.md](docs/evaluation.md).
+GitHub Actions CI (`.github/workflows/ci.yml`) проверяет линтинг, типизацию, CLI `--help` и
+полный набор не-LLM тестов (`pytest -m "not llm"`). Регрессионный `make eval` запускается
+локально на настроенном российском или on-prem LLM-эндпоинте. Подробнее — в [docs/evaluation.md](docs/evaluation.md).
 
 ## 📁 Структура репозитория
 
 ```
 src/pharma_ad_compliance/
   agents/
-    parser_agent.py          # ввод → текст (Vision OCR, SSRF-гард, лимиты PDF/URL)
-    drug_classifier_agent.py # Rx / OTC / БАД / UNKNOWN (FAST_MODEL)
-    rule_checkers/           # 6 параллельных чекеров по подпунктам ст. 24 (DEFAULT_MODEL)
+    _llm.py                  # OpenAI-совместимый клиент (РФ / on-prem, без tools)
+    ocr_engine.py            # local_ocr (RapidOCR) / vlm / hybrid с pixel bbox
+    parser_agent.py          # text / image / batch / url / pdf / docx / pptx + SSRF/zip guards
+    drug_classifier_agent.py # Rx / OTC / БАД / UNKNOWN
+    rule_checkers/           # 9 чекеров ALL_CHECKERS + ohlp_matcher + banner_geometry
     aggregator_agent.py      # дедуп + приоритизация (чистый Python)
-    editor_agent.py          # переписка в до 3 рамок: mechanism/jtbd/benefit (FAST_MODEL)
-    recheck_agent.py         # батч-перепроверка варианта переписки (FAST_MODEL)
-    quality_agent.py         # оценка качества переписки 0–100 по 5 критериям (FAST_MODEL)
-    _llm.py                  # обёртка над google-antigravity SDK (изоляция, семафор, ретраи, таймауты)
-  schemas/                   # Pydantic v2: Creative, Violation, ComplianceReport, PipelineEvent
-  renderers/
-    _shared.py               # общие русские лейблы и форматирование
-    export.py                # экспорт txt/md/html, подсветка, word diff, format_telegram_chunks
-  rag/                       # загрузчик текста ст. 24 ФЗ-38
-  prompts/                   # fz38_article24.md и rewrite_quality_rubric.md
-  web/                       # автономный Web UI без сборки (index.html, app.js, styles.css)
-  case_law_matcher.py        # сопоставление прецедентов ФАС и утверждённых отчётов
+    editor_agent.py          # переписка в до 3 рамок: mechanism/jtbd/benefit
+    recheck_agent.py         # батч-перепроверка варианта переписки
+    quality_agent.py         # оценка качества переписки 0–100 по 5 критериям
+  auth.py                    # Argon2id + HS256 JWT + TenantScope + RBAC
+  db/                        # SQLAlchemy 2.0 ORM, session, tenant-scoped repositories
+  rag/                       # law_index, ohlp_parser, embeddings (bge-m3), HybridRetriever + seed_fas_decisions
+  schemas/                   # Pydantic v2 модели (отчёты, пакеты, ОХЛП, OCR bbox, события)
+  renderers/                 # export (txt/md/html/json, diff, подсветка) + passport (PDF/HTML)
+  web/                       # air-gapped Web UI без сборки (index.html, app.js, styles.css)
+  case_law_matcher.py        # лексический подбор прецедентов ФАС и утверждённых отчётов
   storage.py                 # атомарная запись approved_reports + managed_temp_file
-  pipeline.py                # оркестрация пайплайна и ProgressCallback
-  service.py                 # общий async-фасад ComplianceService (Web / CLI / Telegram)
-  server.py                  # FastAPI REST + SSE + _ApiGuardMiddleware + экспорт
-  cli.py                     # typer CLI: compliance check | serve | eval
+  pipeline.py                # одиночная и пакетная оркестрация + ProgressCallback
+  service.py                 # общий async-фасад ComplianceService
+  server.py                  # FastAPI REST + RBAC + SSE + batch + Passport + история
+  cli.py                     # Typer CLI: check | serve | eval | init-admin | seed-fas
+alembic/                     # миграции PostgreSQL (0001_initial_corporate_schema.py)
 case_law/
   fas_decisions/             # 12 решений ФАС / УФАС / арбитража с permalink, цитатой и RuleId
-  regression_dataset/        # JSONL для `make eval` (всего 20 кейсов)
-    example.jsonl            #   4 синтетических (3 позитивных + 1 clean control)
-    fas_practice.jsonl       #   16 из практики ФАС 2017–2024 (10 позитивных + 6 clean controls)
-  approved_reports/          # отчёты, утверждённые пользователем в Web UI
-  research/                  # сырые research-прогоны (Perplexity Deep Research)
+  regression_dataset/        # JSONL для `make eval` (20 кейсов)
+  approved_reports/          # эталонные отчёты (локальный режим)
+  research/                  # сырые research-прогоны
 .agents/skills/              # karpathy-guidelines, pharma-compliance-check
-GEMINI.md                    # правила и инварианты проекта для Antigravity / Gemini агентов
-docs/                        # architecture.md, agents.md, evaluation.md и примеры
+GEMINI.md                    # правила и инварианты проекта для агентов разработки
+docs/                        # corporate-rf-design.md, architecture.md, agents.md, evaluation.md
 tests/                       # юнит- и интеграционные тесты (без LLM)
-Dockerfile                   # read-only-ready python:3.12-slim образ под нерутового пользователя
-docker-compose.yml           # локальный запуск на 127.0.0.1:8501 с hardening
+Dockerfile                   # python:3.12-slim + fonts-dejavu-core, нерутовый пользователь
+docker-compose.yml           # postgres (pgvector:pg16) + pharma-compliance (hardened)
 requirements.lock            # запиненные зависимости
 ```
 
-## 🧠 База кейсов ФАС и обогащение знаний
+## 🧠 База кейсов ФАС и гибридный RAG
 
-Агент привязан к реальной правоприменительной практике. В репозиторий внесены
-**12 решений ФАС России / УФАС / арбитражных судов 2017–2024 гг.** ([case_law/fas_decisions/](case_law/fas_decisions/)),
-а регрессионный датасет содержит **20 строк**: 4 синтетических кейса в `example.jsonl` и
-16 кейсов (включая 6 paired clean controls) в [`case_law/regression_dataset/fas_practice.jsonl`](case_law/regression_dataset/fas_practice.jsonl).
+В репозиторий включены **12 решений ФАС России / УФАС / арбитражных судов 2017–2024 гг.**
+([`case_law/fas_decisions/`](case_law/fas_decisions/)) и регрессионный датасет из **20 кейсов**
+(`example.jsonl` и [`case_law/regression_dataset/fas_practice.jsonl`](case_law/regression_dataset/fas_practice.jsonl)).
 
-### Пайплайн сбора кейсов
-
-1. **Research-прогон** ([`case_law/research/`](case_law/research/) или ручной обход `fas.gov.ru` / `kad.arbitr.ru`)
-   сохраняется в `case_law/research/<дата>.md` как первичный источник.
-2. **Дистилляция в per-decision MD** ([`case_law/fas_decisions/`](case_law/fas_decisions/)) по шаблону
-   [`case_law/README.md`](case_law/README.md): permalink ФАС, орган, рекламодатель, класс препарата,
-   цитата, норма, маппинг на `RuleId`, штраф.
-3. **Регрессионный JSONL** ([`case_law/regression_dataset/fas_practice.jsonl`](case_law/regression_dataset/fas_practice.jsonl)):
-   положительные кейсы + paired clean controls для проверки recall и precision.
-
-### Цикл «Сохранить в базу знаний»
-
-В Web UI после проверки кнопка **«Сохранить в базу знаний»** вызывает `POST /api/v1/reports/approve`,
-который атомарно записывает JSON в [`case_law/approved_reports/`](case_law/approved_reports/)
-(`approved-<UTC-timestamp>-<sha>.json`) и сбрасывает кэш `case_law_matcher`. Счётчик
-утверждённых отчётов отображается в шапке Web UI и возвращается в `GET /api/v1/health`.
-
-### Следующий этап: векторный RAG
-
-Текущий [`rag/law_index.py`](src/pharma_ad_compliance/rag/law_index.py) загружает и кэширует текст ст. 24 ФЗ-38,
-а [`case_law_matcher.py`](src/pharma_ad_compliance/case_law_matcher.py) выполняет лексический подбор прецедентов
-по префиксам основ слов. Следующий шаг — векторный индекс по `case_law/fas_decisions/` и
-`approved_reports/` для few-shot подмешивания релевантной практики в промпты чекеров.
+Команда `compliance seed-fas` идемпотентно импортирует решения в таблицу `knowledge_entries`
+(`scope="global"`, `source="fas"`), а `HybridRetriever` объединяет векторный поиск
+`pgvector` (`cosine distance`) и русский полнотекстовый поиск PostgreSQL через **RRF** в пределах
+`TenantScope`: глобальные решения ФАС видны всем, утверждённые эталоны и ОХЛП — строго своей
+организации/бренду.
 
 ## 📚 Источники
 
 - [ФЗ-38 «О рекламе» статья 24](http://www.consultant.ru/document/cons_doc_LAW_58968/) — текст закона.
 - [Решения ФАС по рекламе ЛС](https://fas.gov.ru/) — публичная база, основа `case_law/fas_decisions/`.
-- Свежий research-прогон с обзором практики 2018–2026 — [`case_law/research/perplexity-2026-05-25.md`](case_law/research/perplexity-2026-05-25.md).
+- Архитектура корпоративного контура РФ и дорожная карта Релизов 2–3 — [`docs/corporate-rf-design.md`](docs/corporate-rf-design.md).
 - Внутренние правила разработки и безопасности — [`GEMINI.md`](GEMINI.md).
 
 ## 📄 Лицензия

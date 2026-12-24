@@ -1,6 +1,7 @@
 """CLI smoke tests — never touch the LLM, just exercise Typer wiring."""
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import re
@@ -11,11 +12,16 @@ from pathlib import Path
 
 import pytest
 from rich.console import Console
+from sqlalchemy import func, select
 from typer.testing import CliRunner
 
 from pharma_ad_compliance import cli as cli_mod
 from pharma_ad_compliance.agents.parser_agent import ParserInputError
+from pharma_ad_compliance.auth import verify_password
 from pharma_ad_compliance.cli import app
+from pharma_ad_compliance.db.models import KnowledgeEntry, Membership, Organization, User
+from pharma_ad_compliance.db.session import create_db_engine, create_session_factory
+from pharma_ad_compliance.rag import embeddings as rag_embeddings
 from pharma_ad_compliance.schemas import (
     ComplianceReport,
     DrugClass,
@@ -509,3 +515,280 @@ def test_check_with_variants_out_of_range_rejected(
     for bad in ("0", "4"):
         result = runner.invoke(app, ["check", "--text", "x", "--variants", bad])
         assert result.exit_code != 0, f"--variants {bad} should be rejected"
+
+
+def test_cli_help_lists_init_admin_and_seed_fas(runner: CliRunner) -> None:
+    result = runner.invoke(app, ["--help"])
+    assert result.exit_code == 0
+    out = _plain(result.stdout)
+    for cmd in ("init-admin", "seed-fas"):
+        assert cmd in out
+
+
+def test_init_admin_creates_org_user_membership_and_is_idempotent(
+    runner: CliRunner, tmp_path: Path
+) -> None:
+    db_path = tmp_path / "bootstrap.db"
+    db_url = f"sqlite+aiosqlite:///{db_path}"
+    secret_pw = "S3cure-Bootstrap-Pass!"
+
+    first = runner.invoke(
+        app,
+        [
+            "init-admin",
+            "--org",
+            "ФармаПлюс",
+            "--email",
+            "Admin@Pharma.RU",
+            "--password",
+            secret_pw,
+            "--full-name",
+            "Иван Петров",
+            "--database-url",
+            db_url,
+        ],
+    )
+    assert first.exit_code == 0, _plain(first.stdout + getattr(first, "stderr", ""))
+    assert secret_pw not in (first.stdout + getattr(first, "stderr", ""))
+
+    second = runner.invoke(
+        app,
+        [
+            "init-admin",
+            "--org",
+            "ФармаПлюс",
+            "--email",
+            "admin@pharma.ru",
+            "--password",
+            secret_pw,
+            "--database-url",
+            db_url,
+        ],
+    )
+    assert second.exit_code == 0, _plain(second.stdout + getattr(second, "stderr", ""))
+    assert secret_pw not in (second.stdout + getattr(second, "stderr", ""))
+
+    async def _inspect() -> None:
+        engine = create_db_engine(db_url)
+        session_factory = create_session_factory(engine)
+        try:
+            async with session_factory() as session:
+                orgs = (await session.execute(select(Organization))).scalars().all()
+                users = (await session.execute(select(User))).scalars().all()
+                memberships = (await session.execute(select(Membership))).scalars().all()
+
+                assert len(orgs) == 1
+                assert orgs[0].name == "ФармаПлюс"
+                assert orgs[0].slug
+                assert orgs[0].slug.isascii()
+
+                assert len(users) == 1
+                assert users[0].email == "admin@pharma.ru"
+                assert users[0].full_name == "Иван Петров"
+                assert users[0].org_id == orgs[0].id
+                assert users[0].password_hash != secret_pw
+                assert verify_password(secret_pw, users[0].password_hash) is True
+
+                assert len(memberships) == 1
+                assert memberships[0].user_id == users[0].id
+                assert memberships[0].org_id == orgs[0].id
+                assert memberships[0].brand_id is None
+                assert memberships[0].role == "admin"
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_inspect())
+
+
+def test_init_admin_rejects_same_email_in_different_org(
+    runner: CliRunner, tmp_path: Path
+) -> None:
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'conflict.db'}"
+    first = runner.invoke(
+        app,
+        [
+            "init-admin",
+            "--org",
+            "Alpha Pharma",
+            "--email",
+            "admin@example.com",
+            "--password",
+            "AlphaPass-123!",
+            "--database-url",
+            db_url,
+        ],
+    )
+    assert first.exit_code == 0, _plain(first.stdout + getattr(first, "stderr", ""))
+
+    second = runner.invoke(
+        app,
+        [
+            "init-admin",
+            "--org",
+            "Beta Pharma",
+            "--email",
+            "admin@example.com",
+            "--password",
+            "BetaPass-123!",
+            "--database-url",
+            db_url,
+        ],
+    )
+    assert second.exit_code == 1
+    assert "AlphaPass-123!" not in (second.stdout + getattr(second, "stderr", ""))
+    assert "BetaPass-123!" not in (second.stdout + getattr(second, "stderr", ""))
+
+    async def _inspect() -> None:
+        engine = create_db_engine(db_url)
+        session_factory = create_session_factory(engine)
+        try:
+            async with session_factory() as session:
+                memberships = (await session.execute(select(Membership))).scalars().all()
+                assert len(memberships) == 1
+        finally:
+            await engine.dispose()
+
+    asyncio.run(_inspect())
+
+
+def test_init_admin_requires_database_url_and_nonblank_password(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("PHARMA_AD_DATABASE_URL", raising=False)
+    missing_db = runner.invoke(
+        app,
+        [
+            "init-admin",
+            "--org",
+            "Acme",
+            "--email",
+            "admin@acme.ru",
+            "--password",
+            "Pass-123!",
+        ],
+    )
+    assert missing_db.exit_code == 1
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'blank-pw.db'}"
+    blank_pw = runner.invoke(
+        app,
+        [
+            "init-admin",
+            "--org",
+            "Acme",
+            "--email",
+            "admin@acme.ru",
+            "--password",
+            "   ",
+            "--database-url",
+            db_url,
+        ],
+    )
+    assert blank_pw.exit_code == 1
+
+
+def test_seed_fas_indexes_real_decisions_and_is_idempotent(
+    runner: CliRunner, tmp_path: Path
+) -> None:
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'fas.db'}"
+    expected_indexed = 10  # 12 files, 2 have empty rule_ids (out of scope)
+
+    first = runner.invoke(
+        app,
+        ["seed-fas", "--database-url", db_url, "--no-embed"],
+    )
+    assert first.exit_code == 0, _plain(first.stdout + getattr(first, "stderr", ""))
+
+    second = runner.invoke(
+        app,
+        ["seed-fas", "--database-url", db_url, "--no-embed"],
+    )
+    assert second.exit_code == 0, _plain(second.stdout + getattr(second, "stderr", ""))
+    assert "0" in _plain(second.stdout)
+
+    async def _count() -> tuple[int, list[KnowledgeEntry]]:
+        engine = create_db_engine(db_url)
+        session_factory = create_session_factory(engine)
+        try:
+            async with session_factory() as session:
+                total = (
+                    await session.execute(
+                        select(func.count())
+                        .select_from(KnowledgeEntry)
+                        .where(
+                            KnowledgeEntry.scope == "global",
+                            KnowledgeEntry.source == "fas",
+                        )
+                    )
+                ).scalar_one()
+                entries = (
+                    await session.execute(
+                        select(KnowledgeEntry).where(KnowledgeEntry.scope == "global")
+                    )
+                ).scalars().all()
+                return int(total), list(entries)
+        finally:
+            await engine.dispose()
+
+    total, entries = asyncio.run(_count())
+    assert total == expected_indexed
+    assert all(entry.org_id is None for entry in entries)
+    assert all(entry.embedding is None for entry in entries)
+
+
+def test_seed_fas_embeds_when_configured_and_degrades_offline(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case_dir = tmp_path / "case_law"
+    fas_dir = case_dir / "fas_decisions"
+    fas_dir.mkdir(parents=True)
+    (fas_dir / "2024-01-10-sample.md").write_text(
+        "---\n"
+        "case_id: 2024-01-10-sample\n"
+        "date: 2024-01-10\n"
+        "party: ООО Тест\n"
+        "rule_ids: [ART24_P3_NO_SIDE_EFFECTS]\n"
+        "short_quote: Полностью безопасен\n"
+        "---\n"
+        "Тестовое решение ФАС.\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("PHARMA_AD_EMBED_BASE_URL", "http://127.0.0.1:9999/v1")
+
+    async def fake_embed(texts: list[str]) -> list[list[float]]:
+        return [[0.25] * 1024 for _ in texts]
+
+    monkeypatch.setattr(rag_embeddings, "embed_texts", fake_embed)
+    db_embedded = f"sqlite+aiosqlite:///{tmp_path / 'fas-embed.db'}"
+    res_ok = runner.invoke(
+        app,
+        ["seed-fas", "--database-url", db_embedded, "--case-law-dir", str(case_dir)],
+    )
+    assert res_ok.exit_code == 0, _plain(res_ok.stdout + getattr(res_ok, "stderr", ""))
+
+    async def failing_embed(texts: list[str]) -> list[list[float]]:
+        raise rag_embeddings.EmbeddingError("embedding service offline")
+
+    monkeypatch.setattr(rag_embeddings, "embed_texts", failing_embed)
+    db_offline = f"sqlite+aiosqlite:///{tmp_path / 'fas-offline.db'}"
+    res_off = runner.invoke(
+        app,
+        ["seed-fas", "--database-url", db_offline, "--case-law-dir", str(case_dir)],
+    )
+    assert res_off.exit_code == 0, _plain(res_off.stdout + getattr(res_off, "stderr", ""))
+
+    async def _fetch_embedding(db_url: str) -> list[float] | None:
+        engine = create_db_engine(db_url)
+        session_factory = create_session_factory(engine)
+        try:
+            async with session_factory() as session:
+                entry = (await session.execute(select(KnowledgeEntry))).scalar_one()
+                return entry.embedding
+        finally:
+            await engine.dispose()
+
+    emb = asyncio.run(_fetch_embedding(db_embedded))
+    assert emb is not None and len(emb) == 1024
+    assert asyncio.run(_fetch_embedding(db_offline)) is None
