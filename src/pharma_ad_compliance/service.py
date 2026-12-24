@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import time
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, TypeAdapter, ValidationError
@@ -20,15 +20,23 @@ from .renderers.export import (
     build_word_diff,
 )
 from .schemas import (
+    BatchComplianceReport,
     ComplianceReport,
     Creative,
+    DocxCreative,
     ImageCreative,
     PdfCreative,
+    PptxCreative,
+    ProductContext,
     ProgressCallback,
     RewriteFrame,
     TextCreative,
     UrlCreative,
 )
+
+if TYPE_CHECKING:
+    from .auth import TenantScope
+    from .rag.retriever import HybridRetriever
 
 _ALLOWED_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 _SCHEME_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):")
@@ -149,8 +157,11 @@ def _normalize_url(url: str) -> str:
     return f"https://{raw}"
 
 
-def _resolve_upload_suffix(filename: str, kind: Literal["image", "pdf"]) -> str:
-    if kind not in ("image", "pdf"):
+def _resolve_upload_suffix(
+    filename: str,
+    kind: Literal["image", "pdf", "docx", "pptx"],
+) -> str:
+    if kind not in ("image", "pdf", "docx", "pptx"):
         raise ParserInputError(f"Неподдерживаемый тип файла: {kind!r}.")
 
     raw_suffix = Path(filename).suffix.lower()
@@ -164,11 +175,14 @@ def _resolve_upload_suffix(filename: str, kind: Literal["image", "pdf"]) -> str:
             )
         return raw_suffix
 
+    expected_suffix = f".{kind}"
     if not raw_suffix:
-        return ".pdf"
-    if raw_suffix != ".pdf":
-        raise ParserInputError(f"Ожидался PDF-файл (.pdf), получено: {raw_suffix!r}.")
-    return ".pdf"
+        return expected_suffix
+    if raw_suffix != expected_suffix:
+        raise ParserInputError(
+            f"Ожидался файл {kind.upper()} ({expected_suffix}), получено: {raw_suffix!r}."
+        )
+    return expected_suffix
 
 
 def _resolve_preset_image(image_filename: str) -> Path:
@@ -195,14 +209,25 @@ class ComplianceService:
         frames: tuple[RewriteFrame, ...],
         user_feedback: list[str] | None,
         on_progress: ProgressCallback | None,
+        product_context: ProductContext | None = None,
+        retriever: HybridRetriever | None = None,
+        tenant_scope: TenantScope | None = None,
     ) -> CheckResult:
         started = time.perf_counter()
+        extra_kwargs: dict[str, Any] = {}
+        if product_context is not None:
+            extra_kwargs["product_context"] = product_context
+        if retriever is not None:
+            extra_kwargs["retriever"] = retriever
+        if tenant_scope is not None:
+            extra_kwargs["tenant_scope"] = tenant_scope
         report = await pipeline.run_compliance(
             creative,
             include_rewrite=include_rewrite,
             user_feedback=user_feedback,
             rewrite_frames=frames,
             on_progress=on_progress,
+            **extra_kwargs,
         )
         elapsed_s = max(0.0, time.perf_counter() - started)
         annotated_segments = build_annotated_segments(report.extracted_text, report.violations)
@@ -226,6 +251,9 @@ class ComplianceService:
         variants: int = 3,
         user_feedback: list[str] | None = None,
         on_progress: ProgressCallback | None = None,
+        product_context: ProductContext | None = None,
+        retriever: HybridRetriever | None = None,
+        tenant_scope: TenantScope | None = None,
     ) -> CheckResult:
         """Analyze raw advertising copy and return an enriched CheckResult."""
         frames = _validate_variants(variants)
@@ -239,6 +267,9 @@ class ComplianceService:
             frames=frames,
             user_feedback=user_feedback,
             on_progress=on_progress,
+            product_context=product_context,
+            retriever=retriever,
+            tenant_scope=tenant_scope,
         )
 
     async def check_url(
@@ -250,6 +281,9 @@ class ComplianceService:
         variants: int = 3,
         user_feedback: list[str] | None = None,
         on_progress: ProgressCallback | None = None,
+        product_context: ProductContext | None = None,
+        retriever: HybridRetriever | None = None,
+        tenant_scope: TenantScope | None = None,
     ) -> CheckResult:
         """Normalize an http(s) URL, validate it, and run compliance analysis."""
         frames = _validate_variants(variants)
@@ -269,6 +303,9 @@ class ComplianceService:
             frames=frames,
             user_feedback=user_feedback,
             on_progress=on_progress,
+            product_context=product_context,
+            retriever=retriever,
+            tenant_scope=tenant_scope,
         )
 
     async def check_bytes(
@@ -276,14 +313,17 @@ class ComplianceService:
         data: bytes,
         *,
         filename: str,
-        kind: Literal["image", "pdf"],
+        kind: Literal["image", "pdf", "docx", "pptx"],
         creative_id: str | None = None,
         include_rewrite: bool = True,
         variants: int = 3,
         user_feedback: list[str] | None = None,
         on_progress: ProgressCallback | None = None,
+        product_context: ProductContext | None = None,
+        retriever: HybridRetriever | None = None,
+        tenant_scope: TenantScope | None = None,
     ) -> CheckResult:
-        """Validate uploaded image/PDF bytes before creating a managed temp file."""
+        """Validate uploaded image/PDF/DOCX/PPTX bytes before creating a managed temp file."""
         frames = _validate_variants(variants)
         suffix = _resolve_upload_suffix(filename, kind)
         if not data:
@@ -298,15 +338,55 @@ class ComplianceService:
             creative: Creative
             if kind == "image":
                 creative = ImageCreative(image_path=tmp_path, creative_id=creative_id)
-            else:
+            elif kind == "pdf":
                 creative = PdfCreative(pdf_path=tmp_path, creative_id=creative_id)
+            elif kind == "docx":
+                creative = DocxCreative(docx_path=tmp_path, creative_id=creative_id)
+            else:
+                creative = PptxCreative(pptx_path=tmp_path, creative_id=creative_id)
             return await self._run(
                 creative,
                 include_rewrite=include_rewrite,
                 frames=frames,
                 user_feedback=user_feedback,
                 on_progress=on_progress,
+                product_context=product_context,
+                retriever=retriever,
+                tenant_scope=tenant_scope,
             )
+
+    async def check_batch(
+        self,
+        items: list[tuple[str, bytes]],
+        *,
+        batch_id: str | None = None,
+        include_rewrite: bool = True,
+        variants: int = 3,
+        user_feedback: list[str] | None = None,
+        on_progress: ProgressCallback | None = None,
+        product_context: ProductContext | None = None,
+        retriever: HybridRetriever | None = None,
+        tenant_scope: TenantScope | None = None,
+    ) -> BatchComplianceReport:
+        """Validate batch limits and analyze banner images via `pipeline.run_batch_compliance`."""
+        frames = _validate_variants(variants)
+        parser_agent.validate_batch_limits([len(data) for _, data in items])
+        extra_kwargs: dict[str, Any] = {}
+        if product_context is not None:
+            extra_kwargs["product_context"] = product_context
+        if retriever is not None:
+            extra_kwargs["retriever"] = retriever
+        if tenant_scope is not None:
+            extra_kwargs["tenant_scope"] = tenant_scope
+        return await pipeline.run_batch_compliance(
+            items,
+            batch_id=batch_id,
+            include_rewrite=include_rewrite,
+            user_feedback=user_feedback,
+            rewrite_frames=frames,
+            on_progress=on_progress,
+            **extra_kwargs,
+        )
 
     async def check_preset(
         self,
@@ -317,6 +397,9 @@ class ComplianceService:
         variants: int = 3,
         user_feedback: list[str] | None = None,
         on_progress: ProgressCallback | None = None,
+        product_context: ProductContext | None = None,
+        retriever: HybridRetriever | None = None,
+        tenant_scope: TenantScope | None = None,
     ) -> CheckResult:
         """Run compliance analysis for one of the built-in demo presets."""
         preset = _PRESETS_BY_ID.get(preset_id)
@@ -333,6 +416,9 @@ class ComplianceService:
                 variants=variants,
                 user_feedback=user_feedback,
                 on_progress=on_progress,
+                product_context=product_context,
+                retriever=retriever,
+                tenant_scope=tenant_scope,
             )
         frames = _validate_variants(variants)
         if not preset.image_filename:
@@ -345,6 +431,9 @@ class ComplianceService:
             frames=frames,
             user_feedback=user_feedback,
             on_progress=on_progress,
+            product_context=product_context,
+            retriever=retriever,
+            tenant_scope=tenant_scope,
         )
 
     def approve(

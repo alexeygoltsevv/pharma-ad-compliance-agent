@@ -296,8 +296,9 @@ def test_health_and_presets_endpoints() -> None:
         "version": "0.1.0",
         "model": "gemini-2.5-pro",
         "fast_model": "gemini-2.5-flash",
-        "auth_mode": "api_key",
+        "auth_mode": "local",
         "approved_reports_count": 3,
+        "llm_auth_mode": "api_key",
     }
 
     presets_resp = client.get("/api/v1/presets")
@@ -410,7 +411,10 @@ def test_check_stream_emits_error_event_on_service_failure() -> None:
     assert frames[-1][0] == "error"
     err = json.loads(frames[-1][1])
     assert err["status_code"] == 502
-    assert "языковой моделью" in err["detail"].lower() or "gemini_api_key" in err["detail"].lower()
+    assert (
+        "языковой моделью" in err["detail"].lower()
+        or "pharma_ad_llm_base_url" in err["detail"].lower()
+    )
 
     stub.error = ParserInputError("Ссылка ведёт на внутренний адрес (SSRF).")
     resp2 = client.post(
@@ -505,7 +509,7 @@ def test_check_rejects_oversized_file_with_413_and_unsafe_url_with_400(
     stub.error = LLMUnavailableError("connection refused")
     r_unavail = client.post("/api/v1/check", data={"mode": "text", "text": "ok"})
     assert r_unavail.status_code == 502
-    assert "GEMINI_API_KEY" in r_unavail.json()["detail"]
+    assert "PHARMA_AD_LLM_BASE_URL" in r_unavail.json()["detail"]
 
     stub.error = LLMOutputError("bad json")
     r_out = client.post("/api/v1/check", data={"mode": "text", "text": "ok"})
