@@ -962,4 +962,38 @@ def test_web_ui_assets_serve_matching_mime_types() -> None:
     assert re.search(r"sessionStorage\.(?:getItem|setItem|removeItem)\(\s*TOKEN_STORAGE_KEY", js)
     assert not re.search(r"localStorage\.(?:getItem|setItem|removeItem)\(\s*TOKEN_STORAGE_KEY", js)
 
+    # Batch critical count computed from items when BatchComplianceReport.total_critical is absent
+    assert "function computeBatchCriticalCount(" in js_no_comments
+    assert "batchReport.total_critical || 0" not in js_no_comments
+    assert js_no_comments.count("computeBatchCriticalCount(") >= 3  # def + executeBatchCheck + renderBatchView
+
+    # Logout & 401 clean up in-flight checks, open dialogs, drafts, presets, and catalog forms
+    assert "function abortInFlightCheck(" in js_no_comments
+    assert "function closeSecondaryDialogs(" in js_no_comments
+    unauth_match = re.search(r"function handleUnauthorized\([^)]*\)\s*\{(.*?)\n\}", js_no_comments, re.DOTALL)
+    logout_match = re.search(r"function handleLogout\(\)\s*\{(.*?)\n\}", js_no_comments, re.DOTALL)
+    assert unauth_match is not None
+    assert logout_match is not None
+    unauth_body = unauth_match.group(1)
+    logout_body = logout_match.group(1)
+    assert "abortInFlightCheck()" in unauth_body
+    assert "closeSecondaryDialogs()" in unauth_body
+    for snippet in (
+        "abortInFlightCheck()",
+        "closeSecondaryDialogs()",
+        "state.presets = []",
+        "dom.inputText.value = \"\"",
+        "dom.inputUrl.value = \"\"",
+        "clearImageFile(true)",
+        "clearBatchFiles()",
+        "clearOfficeFile()",
+        "dom.createBrandForm.reset()",
+        "dom.createProductForm.reset()",
+        "dom.uploadOhlpForm.reset()",
+        "dom.stopwordsForm.reset()",
+        "setCatalogStatus(\"\")",
+        "renderBrandSelectors()",
+    ):
+        assert snippet in logout_body, snippet
+
 

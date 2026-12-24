@@ -930,14 +930,38 @@ async function fetchHealth() {
   }
 }
 
+function closeSecondaryDialogs() {
+  if (dom.catalogDialog?.open) dom.catalogDialog.close();
+  if (dom.tokenDialog?.open) dom.tokenDialog.close();
+}
+
+function abortInFlightCheck() {
+  if (state.hideProgressTimerId !== null) {
+    window.clearTimeout(state.hideProgressTimerId);
+    state.hideProgressTimerId = null;
+  }
+  if (state.abortController) {
+    state.abortController.abort();
+    state.abortController = null;
+  }
+  stopTimer();
+  state.running = false;
+  dom.progressCard.hidden = true;
+  dom.stageStepper.hidden = false;
+  updateRunButtonState();
+}
+
 function handleUnauthorized(detail = "Сессия истекла. Войдите снова.") {
   if (state.apiAuthMode === "rbac") {
+    abortInFlightCheck();
+    closeSecondaryDialogs();
     setStoredToken("");
     state.currentUser = null;
     renderAuthChrome();
     openLoginDialog(detail);
     return;
   }
+  if (dom.catalogDialog?.open) dom.catalogDialog.close();
   openTokenDialog();
 }
 
@@ -1062,6 +1086,8 @@ async function handleLoginSubmit(event) {
 }
 
 function handleLogout() {
+  abortInFlightCheck();
+  closeSecondaryDialogs();
   setStoredToken("");
   state.currentUser = null;
   state.brands = [];
@@ -1069,18 +1095,39 @@ function handleLogout() {
   state.allProducts = [];
   state.selectedBrandId = "";
   state.selectedProductId = "";
+  state.presets = [];
+  state.selectedPresetId = null;
   state.history = [];
   state.activeEntryId = null;
   state.activeEntryObj = null;
   state.activeDrillEntry = null;
   state.batchDrillReturnId = null;
   state.historyBrandFilter = "";
+
+  dom.inputText.value = "";
+  updateCharCount();
+  dom.inputUrl.value = "";
+  clearImageFile(true);
   clearBatchFiles();
   clearOfficeFile();
   dom.waiverNoteInput.value = "";
   dom.batchWaiverNoteInput.value = "";
+  clearInputError();
+  closeRefineDrawer();
+  closeExportMenu();
+  dom.inputCollapseBtn.hidden = true;
+  setInputCollapsed(false);
+
+  dom.createBrandForm.reset();
+  dom.createProductForm.reset();
+  dom.uploadOhlpForm.reset();
+  dom.stopwordsForm.reset();
+  setCatalogStatus("");
+
+  renderPresets();
   renderAuthChrome();
   renderBrandSelectors();
+  renderCatalogLists();
   renderHistory();
   dom.resultsView.hidden = true;
   dom.batchResultsView.hidden = true;
@@ -2185,7 +2232,8 @@ async function executeBatchCheck(descriptor, feedbackList = []) {
   closeExportMenu();
 
   state.running = true;
-  state.abortController = new AbortController();
+  const controller = new AbortController();
+  state.abortController = controller;
   if (state.hideProgressTimerId !== null) {
     window.clearTimeout(state.hideProgressTimerId);
     state.hideProgressTimerId = null;
@@ -2219,8 +2267,9 @@ async function executeBatchCheck(descriptor, feedbackList = []) {
       method: "POST",
       headers: authHeaders(),
       body: fd,
-      signal: state.abortController.signal,
+      signal: controller.signal,
     });
+    if (controller.signal.aborted) return;
     if (!response.ok) {
       let detail = `Ошибка сервера (HTTP ${response.status})`;
       try {
@@ -2229,6 +2278,7 @@ async function executeBatchCheck(descriptor, feedbackList = []) {
       } catch (_err) {
         // non-JSON
       }
+      if (controller.signal.aborted) return;
       if (response.status === 401) {
         showInputError("Требуется авторизация", detail, { showTokenAction: state.apiAuthMode === "local" });
         handleUnauthorized(detail);
@@ -2243,7 +2293,9 @@ async function executeBatchCheck(descriptor, feedbackList = []) {
     }
 
     const batchReport = await response.json();
+    if (controller.signal.aborted) return;
     const checkRunId = response.headers.get("X-Check-Run-Id") || null;
+    const totalCritical = computeBatchCriticalCount(batchReport);
     setProgressBar(100);
     dom.progressCard.classList.add("is-complete");
     dom.progressStageLabel.textContent = "Пакетная проверка завершена";
@@ -2262,11 +2314,11 @@ async function executeBatchCheck(descriptor, feedbackList = []) {
       sourceKind: "batch",
       batchReport,
       isCompliant: isBatchCompliant(batchReport),
-      criticalCount: batchReport.total_critical || 0,
+      criticalCount: totalCritical,
       waiverNote: "",
       iteration: 1,
       feedback: [...feedbackList],
-      counts: { CRITICAL: batchReport.total_critical || 0, WARNING: 0, RECOMMENDATION: 0 },
+      counts: { CRITICAL: totalCritical, WARNING: 0, RECOMMENDATION: 0 },
       approved: false,
       approvedPath: null,
       isServerStub: false,
@@ -2290,30 +2342,34 @@ async function executeBatchCheck(descriptor, feedbackList = []) {
       await fetchServerHistory();
     }
   } catch (err) {
-    if (err?.name === "AbortError") {
-      showToast("Пакетная проверка отменена.", "warn");
+    if (err?.name === "AbortError" || controller.signal.aborted) {
+      if (!controller.signal.aborted || state.abortController === controller) {
+        showToast("Пакетная проверка отменена.", "warn");
+      }
       return;
     }
     const msg = "Не удалось связаться с локальным сервером. Проверьте, что сервер запущен.";
     showInputError("Сетевая ошибка", msg);
     showToast(msg, "err");
   } finally {
-    stopTimer();
-    state.running = false;
-    state.abortController = null;
-    updateRunButtonState();
-    if (succeeded) {
-      state.hideProgressTimerId = window.setTimeout(() => {
-        state.hideProgressTimerId = null;
-        if (!state.running && getActiveEntry()) {
-          dom.progressCard.hidden = true;
-          dom.stageStepper.hidden = false;
-        }
-      }, 800);
-    } else {
-      dom.progressCard.hidden = true;
-      dom.stageStepper.hidden = false;
-      dom.emptyState.hidden = Boolean(getActiveEntry());
+    if (state.abortController === controller) {
+      stopTimer();
+      state.running = false;
+      state.abortController = null;
+      updateRunButtonState();
+      if (succeeded) {
+        state.hideProgressTimerId = window.setTimeout(() => {
+          state.hideProgressTimerId = null;
+          if (!state.running && getActiveEntry()) {
+            dom.progressCard.hidden = true;
+            dom.stageStepper.hidden = false;
+          }
+        }, 800);
+      } else {
+        dom.progressCard.hidden = true;
+        dom.stageStepper.hidden = false;
+        dom.emptyState.hidden = Boolean(getActiveEntry());
+      }
     }
   }
 }
@@ -2331,7 +2387,8 @@ async function executeCheck(descriptor, feedbackList = [], { onFailureRollback =
   closeExportMenu();
 
   state.running = true;
-  state.abortController = new AbortController();
+  const controller = new AbortController();
+  state.abortController = controller;
   if (state.hideProgressTimerId !== null) {
     window.clearTimeout(state.hideProgressTimerId);
     state.hideProgressTimerId = null;
@@ -2354,8 +2411,9 @@ async function executeCheck(descriptor, feedbackList = [], { onFailureRollback =
       method: "POST",
       headers: authHeaders(),
       body: buildFormData(descriptor, feedbackList),
-      signal: state.abortController.signal,
+      signal: controller.signal,
     });
+    if (controller.signal.aborted) return;
 
     if (!response.ok) {
       let detail = `Ошибка сервера (HTTP ${response.status})`;
@@ -2367,6 +2425,7 @@ async function executeCheck(descriptor, feedbackList = [], { onFailureRollback =
       } catch (_err) {
         // non-JSON response
       }
+      if (controller.signal.aborted) return;
       if (response.status === 401) {
         showInputError("Требуется авторизация", detail, { showTokenAction: state.apiAuthMode === "local" });
         handleUnauthorized(detail);
@@ -2382,6 +2441,7 @@ async function executeCheck(descriptor, feedbackList = [], { onFailureRollback =
     }
 
     await consumeSseStream(response, ({ event, data }) => {
+      if (controller.signal.aborted) return;
       let payload;
       try {
         payload = JSON.parse(data);
@@ -2396,6 +2456,7 @@ async function executeCheck(descriptor, feedbackList = [], { onFailureRollback =
         streamError = payload;
       }
     });
+    if (controller.signal.aborted) return;
 
     if (streamError) {
       const code = streamError.status_code || 500;
@@ -2447,8 +2508,10 @@ async function executeCheck(descriptor, feedbackList = [], { onFailureRollback =
       await fetchServerHistory();
     }
   } catch (err) {
-    if (err?.name === "AbortError") {
-      showToast("Проверка отменена.", "warn");
+    if (err?.name === "AbortError" || controller.signal.aborted) {
+      if (!controller.signal.aborted || state.abortController === controller) {
+        showToast("Проверка отменена.", "warn");
+      }
       if (onFailureRollback) onFailureRollback();
       return;
     }
@@ -2457,22 +2520,32 @@ async function executeCheck(descriptor, feedbackList = [], { onFailureRollback =
     showToast(msg, "err");
     if (onFailureRollback) onFailureRollback();
   } finally {
-    stopTimer();
-    state.running = false;
-    state.abortController = null;
-    updateRunButtonState();
-    if (succeeded) {
-      state.hideProgressTimerId = window.setTimeout(() => {
-        state.hideProgressTimerId = null;
-        if (!state.running && getActiveEntry()) {
-          dom.progressCard.hidden = true;
-        }
-      }, 900);
-    } else {
-      dom.progressCard.hidden = true;
-      dom.emptyState.hidden = Boolean(getActiveEntry());
+    if (state.abortController === controller) {
+      stopTimer();
+      state.running = false;
+      state.abortController = null;
+      updateRunButtonState();
+      if (succeeded) {
+        state.hideProgressTimerId = window.setTimeout(() => {
+          state.hideProgressTimerId = null;
+          if (!state.running && getActiveEntry()) {
+            dom.progressCard.hidden = true;
+          }
+        }, 900);
+      } else {
+        dom.progressCard.hidden = true;
+        dom.emptyState.hidden = Boolean(getActiveEntry());
+      }
     }
   }
+}
+
+function computeBatchCriticalCount(batchReport) {
+  if (typeof batchReport?.total_critical === "number" && Number.isFinite(batchReport.total_critical)) {
+    return batchReport.total_critical;
+  }
+  const items = Array.isArray(batchReport?.items) ? batchReport.items : [];
+  return items.reduce((sum, item) => sum + countBySeverity(item?.report?.violations).CRITICAL, 0);
 }
 
 function isBatchCompliant(batchReport) {
@@ -2613,9 +2686,7 @@ function renderBatchView(entry) {
   const batch = entry.batchReport;
   const items = Array.isArray(batch?.items) ? batch.items : [];
   const failedItems = items.filter((item) => Boolean(item.error)).length;
-  const totalCritical = typeof batch.total_critical === "number"
-    ? batch.total_critical
-    : items.reduce((sum, item) => sum + countBySeverity(item.report?.violations).CRITICAL, 0);
+  const totalCritical = computeBatchCriticalCount(batch);
   const compliant = isBatchCompliant(batch);
   const incompleteItems = getBatchIncompleteItems(batch);
 
