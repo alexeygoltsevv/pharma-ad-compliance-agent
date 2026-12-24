@@ -23,7 +23,7 @@ Default models: `PHARMA_AD_MODEL=gemini-2.5-pro` (rule checkers) and `PHARMA_AD_
    - `_ApiGuardMiddleware` validates `Authorization: Bearer <token>` in constant time on all `/api/v1/*` routes except public `/api/v1/health` whenever `PHARMA_AD_API_TOKEN` is non-empty.
    - Enforces upload body size limits before Starlette parses multipart form data.
 4. **Secrets hygiene:**
-   - Never commit `.env`, `.env.local`, or any leftover local `claude-auth.env` (all remain in `.gitignore` and `.dockerignore`).
+   - Never commit `.env` or `.env.*` secret files (only `.env.example` is tracked; all others remain ignored in `.gitignore` and `.dockerignore`).
    - Do not expose API keys in logs, health responses, or error messages.
 
 ## Key Modules

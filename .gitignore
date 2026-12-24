@@ -17,9 +17,11 @@ env/
 
 # Environment
 .env
-.env.local
-# Keep legacy local secret file ignored (delete manually once migration is verified)
-claude-auth.env
+.env.*
+!.env.example
+
+# Local scratch
+.superpowers/
 
 # IDE
 .vscode/

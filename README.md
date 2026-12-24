@@ -14,9 +14,9 @@
 ![FastAPI](https://img.shields.io/badge/FastAPI-REST_%2B_SSE-009688?logo=fastapi&logoColor=white)
 ![License: MIT](https://img.shields.io/badge/License-MIT-3DA639.svg)
 
-<img src="docs/demo.gif" alt="Демо: загрузка баннера → OCR → отчёт о соответствии" width="880">
+<img src="docs/screenshot.png" alt="Web UI ФармКомплаенс: проверка рекламного креатива по ст. 24 ФЗ-38" width="880">
 
-<sub>Загрузка баннера → Vision-OCR → отчёт по ст. 24 ФЗ-38. Архивная запись предыдущей версии интерфейса; актуальный Web UI работает поверх FastAPI без CDN и сборки.</sub>
+<sub>Автономный Web UI поверх FastAPI: выбор пресетов, режимы ввода (текст / баннер / ссылка / PDF), SSE-прогресс, подсветка нарушений и до 3 compliant-вариантов.</sub>
 
 </div>
 
@@ -274,18 +274,6 @@ FastAPI-сервер (`src/pharma_ad_compliance/server.py`) предоставл
   "rewritten_text": "Препарат показан при ... Имеются противопоказания, проконсультируйтесь со специалистом."
 }
 ```
-
-Архивный снимок разбора (неконформный текст — 3 нарушения):
-
-<div align="center"><img src="docs/screenshot.png" alt="Отчёт по неконформному тексту: метрики, таблица нарушений и переписанный вариант" width="780"></div>
-
-### Разбор нарушений — табличная вёрстка
-
-Каждое нарушение даётся одной строкой: исходный фрагмент → compliant-вариант → ссылка на закон. Строки растут под контент (`vertical-align: top`, перенос по словам), ничего не обрезается:
-
-<div align="center"><img src="docs/violations-table.png" alt="Таблица разбора нарушений: исходный текст, compliant-вариант и комментарий со ссылкой на ст. 24 ФЗ-38" width="880"></div>
-
-Полная HTML-версия для предпросмотра: [docs/violations-table.html](docs/violations-table.html).
 
 > Примечание по неймингу: суффикс `Pn` в `rule_id` — внутренняя метка чекера, а не
 > номер пункта закона (например, `ART24_P3_NO_SIDE_EFFECTS` соответствует ч. 1 п. 8).
