@@ -222,7 +222,7 @@ async def rewrite(
 
     NOTE: This used to return `str | None` (a single rewrite). It now returns a
     list of `(text, frame)` pairs — callers must adapt. The pipeline does, and
-    the CLI/Streamlit are updated in lockstep.
+    the CLI and FastAPI Web UI are updated in lockstep.
     """
     return await rewrite_variants(
         parsed=parsed,

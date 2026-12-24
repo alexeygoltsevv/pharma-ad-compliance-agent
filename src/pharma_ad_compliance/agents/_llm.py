@@ -300,10 +300,18 @@ async def _execute_agent(
         else:
             payload = (await response.text()).strip()
 
-        if response.stop_reason == types.StopReason.QUOTA_EXHAUSTED:
+        stop_reason = response.stop_reason
+        if stop_reason == types.StopReason.QUOTA_EXHAUSTED:
             raise _NonTransientStopError(
-                f"Model stopped with {response.stop_reason.value}",
-                stop_reason=response.stop_reason,
+                f"Model stopped with {stop_reason.value}",
+                stop_reason=stop_reason,
+            )
+        if stop_reason is not None and stop_reason != types.StopReason.UNSPECIFIED:
+            model_name = config.models[0].name if config.models else DEFAULT_MODEL
+            logger.warning(
+                "Antigravity model %s stopped with non-default stop_reason=%s",
+                model_name,
+                getattr(stop_reason, "value", stop_reason),
             )
 
         saw_thinking = False

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 
 import pytest
 from google.antigravity import (
@@ -448,6 +449,56 @@ async def test_execute_agent_structured_fallback_and_quota(monkeypatch):
     with pytest.raises(RuntimeError) as exc_info:
         await _execute_agent("hi", cfg, expect_structured=False)
     assert _is_transient_sdk_error(exc_info.value) is False
+
+
+async def test_execute_agent_logs_warning_on_non_default_stop_reason(
+    monkeypatch, caplog: pytest.LogCaptureFixture
+):
+    class _FakeResponse:
+        stop_reason = types.StopReason.MAX_OUTPUT_TOKENS_EXCEEDED
+        usage_metadata = None
+
+        async def structured_output(self) -> object:
+            return None
+
+        async def text(self) -> str:
+            return "partial output"
+
+        @property
+        def thoughts(self):
+            async def _gen():
+                if False:
+                    yield ""
+
+            return _gen()
+
+    class _FakeAgent:
+        def __init__(self, _config) -> None:
+            pass
+
+        async def __aenter__(self) -> _FakeAgent:
+            return self
+
+        async def __aexit__(self, *_args) -> None:
+            return None
+
+        async def chat(self, _prompt) -> _FakeResponse:
+            return _FakeResponse()
+
+    monkeypatch.setattr("pharma_ad_compliance.agents._llm.Agent", _FakeAgent)
+    cfg = _build_agent_config(system_prompt="sys", model="gemini-2.5-flash")
+
+    with caplog.at_level(logging.WARNING, logger="pharma_ad_compliance.agents._llm"):
+        payload, saw_thinking = await _execute_agent("hi", cfg, expect_structured=False)
+
+    assert payload == "partial output"
+    assert saw_thinking is False
+    assert any(
+        rec.levelno == logging.WARNING
+        and "MAX_OUTPUT_TOKENS_EXCEEDED" in rec.message
+        and "gemini-2.5-flash" in rec.message
+        for rec in caplog.records
+    )
 
 
 async def _async_noop(*_args, **_kwargs):

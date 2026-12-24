@@ -61,7 +61,7 @@ _ALLOW_PRIVATE_URLS = os.environ.get("PHARMA_AD_ALLOW_PRIVATE_URLS", "").strip()
 _PRIVATE_URLS_WARNED = False
 _HTML_TAGS_TO_STRIP = ("script", "style", "noscript", "iframe", "svg", "footer", "header", "nav")
 # Landing pages routinely yield 10–20 KB of text after strip (carousels, FAQ, reviews).
-# Sonnet on that much input takes 60–90s per checker call → 8 calls × 5-parallel = ~3 min.
+# Large inputs slow down parallel rule-checker calls and inflate token usage.
 # Cap to keep checks fast; ad claims and disclaimers are almost always above the fold.
 _URL_TEXT_LIMIT = int(os.environ.get("PHARMA_AD_URL_TEXT_LIMIT", "8000"))
 
@@ -298,7 +298,7 @@ async def _parse_pdf(pdf_path: Path) -> tuple[str, dict[str, str]]:
     Strategy: first try the embedded text layer (PyMuPDF). If a page yields too
     little text (< `_PDF_MIN_CHARS_PER_PAGE`), that page is likely image-only
     (designer-exported mockup, scan) — re-render it at `_PDF_RENDER_DPI` and pass
-    through Claude Vision. Image-only pages are OCR'd concurrently (bounded by the
+    through Vision OCR (`FAST_MODEL`). Image-only pages are OCR'd concurrently (bounded by the
     shared LLM semaphore) and stitched back in document order.
     """
     doc = pymupdf.open(pdf_path)

@@ -98,8 +98,8 @@ def format_precedents_line(prec: tuple[CaseRef, ...] | Violation) -> str | None:
     """Render precedent CaseRefs as a compact "⚖️ Похожие дела: ..." one-liner.
 
     Accepts either a tuple of CaseRefs (preferred) or a Violation (for
-    backwards-compat with the old `_format_precedents_line(v)` callsite in
-    `app.py`). Returns None when there are no precedents.
+    backwards-compat with earlier `_format_precedents_line(v)` callsites).
+    Returns None when there are no precedents.
 
     Example: "⚖️ Похожие дела: Канефрон Н 2020 (200 000 ₽); Артра 2024"
     """
@@ -128,8 +128,8 @@ def format_precedent_full(ref: CaseRef) -> str:
     if ref.short_quote:
         parts.append(f"«{ref.short_quote}»")
     line = " · ".join(parts)
-    if ref.url:
-        line += f"  \n[Источник]({ref.url})"
+    if ref.url and ref.url.strip().lower().startswith(("http://", "https://")):
+        line += f"  \n[Источник]({ref.url.strip()})"
     return line
 
 
@@ -188,8 +188,8 @@ def format_table_rows(
 def render_violations_table_html(rows: list[dict[str, str]]) -> str:
     """Render the violation table as a self-contained HTML string.
 
-    Returned HTML is wrapped in a <style> + <table> block; callers pass it to
-    `st.markdown(..., unsafe_allow_html=True)`. Extracted here so both views
+    Returned HTML is wrapped in a <style> + <table> block; callers embed it
+    directly in HTML report views. Extracted here so both views
     share one table style and so the HTML can be snapshot-tested.
     """
     headers = ["Исходный текст", "Compliant вариант", "Комментарий (источник)"]

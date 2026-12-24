@@ -2186,7 +2186,7 @@ function runRefinement(entry, commentText) {
   const nextFeedback = [...entry.feedback, commentText];
   const descriptor = {
     ...entry.request,
-    // Always re-run rewrites when refining via feedback if user expects updated copy.
+    // Preserve the entry's includeRewrite setting when refining via feedback.
     includeRewrite: entry.request.includeRewrite,
   };
   executeCheck(descriptor, nextFeedback, {
@@ -2200,6 +2200,7 @@ async function handleApprove() {
   const entry = getActiveEntry();
   if (!entry || entry.approved) return;
 
+  const isActive = () => getActiveEntry()?.id === entry.id;
   dom.approveBtn.disabled = true;
   dom.approveBtnLabel.textContent = "Сохранение…";
   try {
@@ -2209,8 +2210,10 @@ async function handleApprove() {
       body: JSON.stringify({ report: entry.result.report, feedback: entry.feedback }),
     });
     if (resp.status === 401) {
-      dom.approveBtn.disabled = false;
-      dom.approveBtnLabel.textContent = "Сохранить в базу знаний";
+      if (isActive()) {
+        dom.approveBtn.disabled = false;
+        dom.approveBtnLabel.textContent = "Сохранить в базу знаний";
+      }
       showToast("Требуется Bearer-токен для сохранения отчёта.", "err");
       openTokenDialog();
       return;
@@ -2232,11 +2235,15 @@ async function handleApprove() {
       updateKbCount(data.approved_reports_count);
     }
     renderHistory();
-    renderActiveEntry();
+    if (isActive()) {
+      renderActiveEntry();
+    }
     showToast("Отчёт сохранён в базу знаний", "ok");
   } catch (err) {
-    dom.approveBtn.disabled = false;
-    dom.approveBtnLabel.textContent = "Сохранить в базу знаний";
+    if (isActive()) {
+      dom.approveBtn.disabled = false;
+      dom.approveBtnLabel.textContent = "Сохранить в базу знаний";
+    }
     showToast(`Не удалось сохранить отчёт: ${err?.message || "ошибка"}`, "err");
   }
 }

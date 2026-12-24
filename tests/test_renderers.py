@@ -217,6 +217,19 @@ def test_format_precedent_full_minimal(case_ref_no_fine: CaseRef):
     assert "Источник" not in out  # no URL
 
 
+def test_format_precedent_full_rejects_unsafe_url_scheme():
+    ref = CaseRef(
+        case_id="bad-url",
+        date="2024-01-01",
+        party="Test",
+        source="fas",
+        url="javascript:alert(1)",
+    )
+    out = format_precedent_full(ref)
+    assert "javascript:" not in out
+    assert "[Источник](" not in out
+
+
 # ─── score_badge ──────────────────────────────────────────────────────────────
 
 

@@ -22,6 +22,9 @@ from pharma_ad_compliance.schemas import (
     PipelineEvent,
     RewriteScore,
     RewriteVariant,
+    RuleId,
+    Severity,
+    Violation,
 )
 from pharma_ad_compliance.service import CheckResult, ComplianceService
 
@@ -336,6 +339,63 @@ def test_cli_render_shows_partial_results_warning_when_failed_checkers_present(
     rendered = buf.getvalue()
     assert "art24_other" in rendered
     assert "Частичный результат" in rendered
+
+
+def test_cli_render_escapes_rich_markup_in_untrusted_text(monkeypatch) -> None:
+    buf = io.StringIO()
+    test_console = Console(file=buf, width=200, no_color=True)
+    monkeypatch.setattr(cli_mod, "console", test_console)
+
+    report = ComplianceReport(
+        source_kind="text",
+        drug_class=DrugClass.OTC,
+        extracted_text="заглушка",
+        violations=[
+            Violation(
+                rule_id=RuleId.ART24_P3_NO_SIDE_EFFECTS,
+                severity=Severity.CRITICAL,
+                quote="[red]danger[/red]",
+                explanation="bad [bold]claim[/bold]",
+                suggested_fix="use [italic]safe[/italic]",
+            ),
+            Violation(
+                rule_id=RuleId.ART24_P5_MANDATORY_DISCLAIMER,
+                severity=Severity.CRITICAL,
+                quote=None,
+                explanation="missing disclaimer",
+            ),
+        ],
+        rewrite_variants=(
+            RewriteVariant(
+                text="Rewrite with [red]danger[/red] and [bold]tag[/bold]",
+                frame="mechanism",
+                compliance_passed=True,
+            ),
+        ),
+        generated_at=datetime.now(UTC),
+    )
+    cli_mod._render(report)
+    rendered = buf.getvalue()
+    assert "[red]danger[/red]" in rendered
+    assert "bad [bold]claim[/bold]" in rendered
+    assert "use [italic]safe[/italic]" in rendered
+    assert "Rewrite with [red]danger[/red] and [bold]tag[/bold]" in rendered
+    assert "(absence)" in rendered
+    assert "[dim]" not in rendered
+
+    # Also verify legacy rewritten_text fallback is escaped.
+    buf2 = io.StringIO()
+    monkeypatch.setattr(cli_mod, "console", Console(file=buf2, width=200, no_color=True))
+    fallback_report = ComplianceReport(
+        source_kind="text",
+        drug_class=DrugClass.OTC,
+        extracted_text="заглушка",
+        violations=[],
+        rewritten_text="Fallback [red]danger[/red] text",
+        generated_at=datetime.now(UTC),
+    )
+    cli_mod._render(fallback_report)
+    assert "Fallback [red]danger[/red] text" in buf2.getvalue()
 
 
 def test_cli_serve_invokes_uvicorn(runner: CliRunner, monkeypatch) -> None:

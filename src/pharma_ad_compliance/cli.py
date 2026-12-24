@@ -300,8 +300,8 @@ def _render(report: ComplianceReport) -> None:
             table.add_row(
                 f"[{colour}]{v.severity.value}[/{colour}]",
                 v.rule_id.value,
-                v.quote or "[dim](absence)[/dim]",
-                why,
+                escape(v.quote) if v.quote else "[dim](absence)[/dim]",
+                escape(why),
             )
         console.print(table)
 
@@ -320,9 +320,11 @@ def _render(report: ComplianceReport) -> None:
                 else f"[red]{len(variant.recheck_violations)} residual issue(s)[/red]"
             )
             title = f"Rewrite — {variant.frame}-led{score} · {status}"
-            console.print(Panel(variant.text, title=title, expand=False))
+            console.print(Panel(escape(variant.text), title=title, expand=False))
     elif report.rewritten_text:
-        console.print(Panel(report.rewritten_text, title="Rewritten (compliant)", expand=False))
+        console.print(
+            Panel(escape(report.rewritten_text), title="Rewritten (compliant)", expand=False)
+        )
 
 
 if __name__ == "__main__":

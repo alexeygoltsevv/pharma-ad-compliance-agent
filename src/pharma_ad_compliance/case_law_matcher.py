@@ -18,8 +18,9 @@ Index sources (built once at first call, cached via `functools.cache`):
   short_quote: "Препарат назван безопасным без указания противопоказаний"
   ---
   ```
-- `case_law/approved_reports/*.json` — produced by the Streamlit "Утвердить
-  ответ" button. We walk `violations[].rule_id` and emit one CaseRef per file.
+- `case_law/approved_reports/*.json` — produced by the Web UI "Сохранить в базу
+  знаний" button (via `storage.save_approved_report`). We walk
+  `violations[].rule_id` and emit one CaseRef per file.
 
 The matcher is best-effort: a malformed YAML block or missing required field
 logs a warning and skips that file rather than crashing the pipeline.
@@ -283,7 +284,7 @@ def _extract_party(payload: dict[str, Any]) -> str:
         sid = source.get("id") or source.get("name")
         if isinstance(sid, str) and sid.strip():
             return sid.strip()
-    # Reports produced by the Streamlit UI today don't carry brand metadata —
+    # Reports produced by the Web UI today don't carry brand metadata —
     # fall back to a neutral label.
     return "Внутренний отчёт"
 
@@ -300,28 +301,37 @@ def _build_index(
     `find_precedents` to drop self-references when the user re-checks an ad
     they previously approved.
     """
-    case_root = root or storage.resolve_case_law_root()
-    if case_root is None or not case_root.exists():
+    case_root = root if root is not None else storage.resolve_case_law_root()
+    has_case_root = case_root is not None and case_root.exists()
+    approved_dir = (
+        root / "approved_reports"
+        if root is not None
+        else storage.resolve_approved_dir()
+    )
+    has_approved_dir = approved_dir.exists()
+
+    if not has_case_root and not has_approved_dir:
         logger.info("case_law root not found — precedent index will be empty")
         return {}
 
     index: dict[RuleId, list[_IndexEntry]] = {}
 
-    fas_dir = case_root / "fas_decisions"
-    if fas_dir.exists():
-        for md in sorted(fas_dir.glob("*.md")):
-            try:
-                entries = _load_fas_file(md)
-            except Exception as exc:  # noqa: BLE001 — degrade gracefully
-                logger.warning("case_law %s: skipped (%s)", md.name, exc)
-                continue
-            for rid, ref, tokens in entries:
-                index.setdefault(rid, []).append(
-                    _IndexEntry(ref=ref, original_text=None, tokens=tokens)
-                )
+    if has_case_root:
+        assert case_root is not None
+        fas_dir = case_root / "fas_decisions"
+        if fas_dir.exists():
+            for md in sorted(fas_dir.glob("*.md")):
+                try:
+                    entries = _load_fas_file(md)
+                except Exception as exc:  # noqa: BLE001 — degrade gracefully
+                    logger.warning("case_law %s: skipped (%s)", md.name, exc)
+                    continue
+                for rid, ref, tokens in entries:
+                    index.setdefault(rid, []).append(
+                        _IndexEntry(ref=ref, original_text=None, tokens=tokens)
+                    )
 
-    approved_dir = case_root / "approved_reports"
-    if approved_dir.exists():
+    if has_approved_dir:
         for jf in sorted(approved_dir.glob("approved-*.json")):
             try:
                 triples = _load_approved_file(jf)

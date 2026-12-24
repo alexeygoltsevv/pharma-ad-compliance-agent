@@ -754,6 +754,30 @@ async def test_oversized_content_length_rejected_before_reading_body(
     assert stub.calls == []
 
 
+async def test_huge_content_length_digits_rejected_with_400_not_500() -> None:
+    import pharma_ad_compliance.server as server_mod
+
+    stub = _StubService()
+    app = server_mod.create_app(service=stub)  # type: ignore[arg-type]
+
+    boundary = "----testboundary"
+    status, _headers, body, receive_calls = await _call_asgi(
+        app,
+        method="POST",
+        path="/api/v1/check",
+        headers=[
+            (b"content-type", f"multipart/form-data; boundary={boundary}".encode("ascii")),
+            (b"content-length", b"1" * 5000),
+        ],
+        chunks=[b"should-never-be-read"],
+    )
+
+    assert status == 400
+    assert "content-length" in json.loads(body.decode("utf-8"))["detail"].lower()
+    assert receive_calls == 0
+    assert stub.calls == []
+
+
 @pytest.mark.parametrize("path", ["/api/v1/check", "/api/v1/check/stream"])
 async def test_chunked_upload_aborts_with_413_without_reading_remaining_chunks(
     monkeypatch: pytest.MonkeyPatch,

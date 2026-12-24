@@ -1980,6 +1980,11 @@ button[aria-expanded="true"] .chevron {
   box-shadow: var(--shadow-lg);
   animation: toastIn 180ms ease;
 }
+[data-theme="dark"] .toast:not(.toast--ok):not(.toast--warn):not(.toast--err) {
+  background: var(--bg-subtle);
+  color: var(--ink-1);
+  border: 1px solid var(--border-strong);
+}
 .toast--ok { background: #067647; color: #ffffff; }
 .toast--warn { background: #b54708; color: #ffffff; }
 .toast--err { background: #b42318; color: #ffffff; }

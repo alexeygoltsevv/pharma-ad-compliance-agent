@@ -220,7 +220,16 @@ class _ApiGuardMiddleware:
                     detail="Некорректный заголовок Content-Length.",
                 )
                 return
-            if int(raw_len) > body_cap:
+            try:
+                content_length = int(raw_len)
+            except ValueError:
+                await _send_json_error(
+                    send,
+                    status_code=400,
+                    detail="Некорректный заголовок Content-Length.",
+                )
+                return
+            if content_length > body_cap:
                 await _send_json_error(
                     send,
                     status_code=413,

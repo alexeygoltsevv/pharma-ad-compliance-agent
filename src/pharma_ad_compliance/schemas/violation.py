@@ -120,7 +120,7 @@ class Violation(BaseModel):
 class RewriteScore(BaseModel):
     """5-criterion 0-100 quality score for a single rewrite variant.
 
-    Each criterion is graded 0-20 by a separate Haiku pass; `total` is the
+    Each criterion is graded 0-20 by a separate `FAST_MODEL` pass; `total` is the
     arithmetic sum and is validated against `breakdown.values()` so the model
     cannot return an inconsistent rollup.
     """
@@ -170,7 +170,7 @@ class RewriteVariant(BaseModel):
 
     `recheck_violations` is a tuple (not a list) so the model stays hashable —
     consistent with `Violation.precedents` — and `quality_score` is optional
-    because scoring is best-effort (a failed Haiku call must not crash the
+    because scoring is best-effort (a failed `FAST_MODEL` call must not crash the
     whole report).
     """
 
