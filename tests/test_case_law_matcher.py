@@ -13,14 +13,14 @@ from pathlib import Path
 
 import pytest
 
-from pharma_ad_compliance import case_law_matcher
+from pharma_ad_compliance import case_law_matcher, storage
 from pharma_ad_compliance.case_law_matcher import (
     _build_index,
     clear_cache,
     enrich_with_precedents,
     find_precedents,
 )
-from pharma_ad_compliance.schemas import RuleId, Severity, Violation
+from pharma_ad_compliance.schemas import ComplianceReport, DrugClass, RuleId, Severity, Violation
 
 
 # ─── Fixture builders ────────────────────────────────────────────────────────
@@ -245,6 +245,41 @@ def test_find_precedents_limit_zero_returns_empty(case_law_root: Path):
     assert find_precedents(v, root=case_law_root, limit=0) == []
 
 
+def test_find_precedents_ranks_lexically_similar_case_above_newer_unrelated_case(
+    tmp_path: Path,
+):
+    """Lexical overlap (with 5-char Russian prefix stemming) beats newer date."""
+    fas = tmp_path / "fas_decisions"
+    _write_fas(
+        fas, "2019-04-02-older-pediatric",
+        date="2019-04-02",
+        party="Материа Медика",
+        rule_ids=["ART24_P3_NO_SIDE_EFFECTS"],
+        short_quote="детский анаферон для малышей — безопасность доказана",
+    )
+    _write_fas(
+        fas, "2024-05-07-newer-joints",
+        date="2024-05-07",
+        party="Нижфарм",
+        rule_ids=["ART24_P3_NO_SIDE_EFFECTS"],
+        short_quote="суставы и хрящи восстанавливаются без боли",
+    )
+    v = Violation(
+        rule_id=RuleId.ART24_P3_NO_SIDE_EFFECTS,
+        severity=Severity.CRITICAL,
+        quote="полностью безопасен",
+        explanation="Гарантия безопасности запрещена.",
+    )
+    refs = find_precedents(
+        v,
+        root=tmp_path,
+        creative_text="Детский сироп для малышей — полностью безопасен при простуде.",
+    )
+    assert len(refs) == 2
+    assert refs[0].case_id == "2019-04-02-older-pediatric"
+    assert refs[1].case_id == "2024-05-07-newer-joints"
+
+
 # ─── enrich_with_precedents ──────────────────────────────────────────────────
 def test_enrich_only_touches_critical_by_default(case_law_root: Path):
     crit = _violation(RuleId.ART24_P3_NO_SIDE_EFFECTS, severity=Severity.CRITICAL)
@@ -309,3 +344,34 @@ def test_enrich_severity_floor_widens_to_warning(case_law_root: Path):
         [warn], root=case_law_root, severity_floor=Severity.WARNING,
     )
     assert len(out[0].precedents) == 2
+
+
+@pytest.mark.parametrize("case_law_mode", ["separate_dir", "missing_root"])
+def test_find_precedents_loads_standalone_approved_dir(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    case_law_mode: str,
+):
+    """PHARMA_AD_APPROVED_DIR is indexed even when decoupled from case_law root."""
+    approved_dir = tmp_path / "isolated_approved"
+    monkeypatch.setenv("PHARMA_AD_APPROVED_DIR", str(approved_dir))
+    if case_law_mode == "separate_dir":
+        fas_root = tmp_path / "separate_case_law"
+        fas_root.mkdir()
+        monkeypatch.setenv("PHARMA_AD_CASE_LAW_DIR", str(fas_root))
+    else:
+        monkeypatch.setattr(storage, "resolve_case_law_root", lambda: None)
+
+    violation = _violation(RuleId.ART24_P3_NO_SIDE_EFFECTS)
+    report = ComplianceReport(
+        source_kind="text",
+        drug_class=DrugClass.OTC,
+        extracted_text="исходный утверждённый креатив",
+        violations=[violation],
+    )
+    saved_path = storage.save_approved_report(report, [])
+
+    refs = find_precedents(violation, creative_text="другой креатив")
+    assert len(refs) == 1
+    assert refs[0].source == "approved"
+    assert refs[0].case_id == saved_path.stem

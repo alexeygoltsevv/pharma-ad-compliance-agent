@@ -1,27 +1,32 @@
-"""CLI entrypoint — `compliance check ...` after `pip install -e .`."""
+"""CLI entrypoint — `compliance check|serve|eval ...` after `pip install -e .`."""
 from __future__ import annotations
 
 import asyncio
 import json
+from enum import Enum
 from pathlib import Path
 
 import typer
 from rich.console import Console
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 
 from .agents._llm import LLMOutputError, LLMUnavailableError
-from .agents.editor_agent import DEFAULT_FRAMES
+from .agents.parser_agent import ParserInputError
 from .pipeline import run_compliance
+from .renderers.export import (
+    format_html_report,
+    format_markdown_report,
+    format_plain_text_report,
+)
 from .schemas import (
     ComplianceReport,
-    Creative,
-    ImageCreative,
-    PdfCreative,
+    PipelineEvent,
     Severity,
     TextCreative,
-    UrlCreative,
 )
+from .service import CheckResult, ComplianceService
 
 app = typer.Typer(
     name="compliance",
@@ -30,6 +35,42 @@ app = typer.Typer(
     add_completion=False,
 )
 console = Console()
+err_console = Console(stderr=True)
+
+
+class OutputFormat(str, Enum):
+    """Supported serialization formats for `compliance check --format`."""
+
+    JSON = "json"
+    MD = "md"
+    HTML = "html"
+    TXT = "txt"
+
+
+def _failed_checkers(report: ComplianceReport) -> list[str]:
+    raw = report.diagnostics.get("failed_checkers")
+    if isinstance(raw, list | tuple):
+        return [str(item) for item in raw if str(item).strip()]
+    if isinstance(raw, str) and raw.strip():
+        return [raw.strip()]
+    return []
+
+
+def _format_report(report: ComplianceReport, output_format: OutputFormat) -> str:
+    if output_format == OutputFormat.MD:
+        return format_markdown_report(report)
+    if output_format == OutputFormat.HTML:
+        return format_html_report(report)
+    if output_format == OutputFormat.TXT:
+        return format_plain_text_report(report)
+    return report.model_dump_json(indent=2)
+
+
+def _read_input_bytes(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise ParserInputError(f"Не удалось прочитать файл {path}: {exc}") from exc
 
 
 @app.command()
@@ -50,39 +91,111 @@ def check(
             "1=mechanism only, 2=+jtbd, 3=all three (mechanism, jtbd, benefit)."
         ),
     ),
-    out: Path | None = typer.Option(None, "--out", help="Write the report to this path (JSON)"),
-):
+    out: Path | None = typer.Option(None, "--out", help="Write the report to this path"),
+    output_format: OutputFormat = typer.Option(
+        OutputFormat.JSON,
+        "--format",
+        case_sensitive=False,
+        help="Report export format: json (default), md, html, or txt.",
+    ),
+) -> None:
     """Run the compliance pipeline against a single creative."""
-    sources = [s for s in (text, image, url, pdf) if s]
+    sources = [s for s in (text, image, url, pdf) if s is not None]
     if len(sources) != 1:
         raise typer.BadParameter("Provide exactly one of --text, --image, --url, --pdf")
 
-    creative: Creative
-    if text is not None:
-        creative = TextCreative(text=text, creative_id=creative_id)
-    elif image is not None:
-        creative = ImageCreative(image_path=image, creative_id=creative_id)
-    elif pdf is not None:
-        creative = PdfCreative(pdf_path=pdf, creative_id=creative_id)
-    else:
-        creative = UrlCreative(url=url, creative_id=creative_id)  # type: ignore[arg-type]
+    service = ComplianceService()
+    include_rewrite = not no_rewrite
 
-    # Subset of the editor's default frame order — keeps the same naming so
-    # downstream consumers don't have to track separate enum orderings.
-    frames = DEFAULT_FRAMES[:variants]
-    report = asyncio.run(
-        run_compliance(
-            creative,
-            include_rewrite=not no_rewrite,
-            rewrite_frames=frames,
-        )
-    )
+    try:
+        with err_console.status("[bold cyan]Starting compliance check...[/bold cyan]") as status:
+            def on_progress(event: PipelineEvent) -> None:
+                status.update(
+                    f"[bold cyan][{event.progress_pct:3d}%][/bold cyan] "
+                    f"{escape(event.stage)}: {escape(event.message)}"
+                )
+
+            result: CheckResult
+            if text is not None:
+                result = asyncio.run(
+                    service.check_text(
+                        text,
+                        creative_id=creative_id,
+                        include_rewrite=include_rewrite,
+                        variants=variants,
+                        on_progress=on_progress,
+                    )
+                )
+            elif image is not None:
+                data = _read_input_bytes(image)
+                result = asyncio.run(
+                    service.check_bytes(
+                        data,
+                        filename=image.name,
+                        kind="image",
+                        creative_id=creative_id,
+                        include_rewrite=include_rewrite,
+                        variants=variants,
+                        on_progress=on_progress,
+                    )
+                )
+            elif pdf is not None:
+                data = _read_input_bytes(pdf)
+                result = asyncio.run(
+                    service.check_bytes(
+                        data,
+                        filename=pdf.name,
+                        kind="pdf",
+                        creative_id=creative_id,
+                        include_rewrite=include_rewrite,
+                        variants=variants,
+                        on_progress=on_progress,
+                    )
+                )
+            else:
+                assert url is not None
+                result = asyncio.run(
+                    service.check_url(
+                        url,
+                        creative_id=creative_id,
+                        include_rewrite=include_rewrite,
+                        variants=variants,
+                        on_progress=on_progress,
+                    )
+                )
+    except (ParserInputError, ValueError, LLMUnavailableError, LLMOutputError) as exc:
+        err_console.print(f"[bold red]Error:[/bold red] {escape(str(exc))}")
+        raise typer.Exit(code=1) from exc
+
+    report = result.report
+    if out is None and output_format != OutputFormat.JSON:
+        typer.echo(_format_report(report, output_format))
+        return
+
     _render(report)
 
-    if out:
+    if out is not None:
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
-        console.print(f"\n[dim]Saved JSON to {out}[/dim]")
+        out.write_text(_format_report(report, output_format), encoding="utf-8")
+        console.print(f"\n[dim]Saved {output_format.value.upper()} to {out}[/dim]")
+
+
+@app.command()
+def serve(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host for the FastAPI server."),
+    port: int = typer.Option(8501, "--port", min=1, max=65535, help="Bind port."),
+    reload: bool = typer.Option(False, "--reload", help="Enable auto-reload for development."),
+) -> None:
+    """Run the local FastAPI server and Web UI."""
+    import uvicorn
+
+    console.print(f"[bold]Starting Pharma Ad Compliance server[/bold] at http://{host}:{port}")
+    uvicorn.run(
+        "pharma_ad_compliance.server:app",
+        host=host,
+        port=port,
+        reload=reload,
+    )
 
 
 @app.command("eval")
@@ -92,8 +205,8 @@ def eval_cmd(
         "--dataset",
         help="Directory with .jsonl files of {input, expected_rule_ids}",
     ),
-):
-    """Run the regression dataset (LLM calls, subscription auth required)."""
+) -> None:
+    """Run the regression dataset (LLM calls, GEMINI_API_KEY or Vertex ADC required)."""
     files = sorted(dataset.glob("*.jsonl"))
     if not files:
         console.print(f"[yellow]No .jsonl files in {dataset}[/yellow]")
@@ -160,6 +273,19 @@ def _render(report: ComplianceReport) -> None:
     )
     console.print(Panel(header, expand=False))
 
+    failed = _failed_checkers(report)
+    if failed:
+        checkers_text = ", ".join(escape(name) for name in failed)
+        console.print(
+            Panel(
+                f"Не удалось выполнить чекеры: [bold]{checkers_text}[/bold]. "
+                "Отчёт содержит частичные результаты — повторите проверку для полноты.",
+                title="[bold yellow]⚠ Частичный результат[/bold yellow]",
+                border_style="yellow",
+                expand=False,
+            )
+        )
+
     if not report.violations:
         console.print("[green]No violations found.[/green]")
     else:
@@ -174,8 +300,8 @@ def _render(report: ComplianceReport) -> None:
             table.add_row(
                 f"[{colour}]{v.severity.value}[/{colour}]",
                 v.rule_id.value,
-                v.quote or "[dim](absence)[/dim]",
-                why,
+                escape(v.quote) if v.quote else "[dim](absence)[/dim]",
+                escape(why),
             )
         console.print(table)
 
@@ -194,9 +320,11 @@ def _render(report: ComplianceReport) -> None:
                 else f"[red]{len(variant.recheck_violations)} residual issue(s)[/red]"
             )
             title = f"Rewrite — {variant.frame}-led{score} · {status}"
-            console.print(Panel(variant.text, title=title, expand=False))
+            console.print(Panel(escape(variant.text), title=title, expand=False))
     elif report.rewritten_text:
-        console.print(Panel(report.rewritten_text, title="Rewritten (compliant)", expand=False))
+        console.print(
+            Panel(escape(report.rewritten_text), title="Rewritten (compliant)", expand=False)
+        )
 
 
 if __name__ == "__main__":

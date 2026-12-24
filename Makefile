@@ -1,8 +1,7 @@
-.PHONY: install install-locked lock lint typecheck test coverage eval audit demo demo-static streamlit clean
+.PHONY: install install-locked lock lint typecheck test coverage eval audit demo demo-static serve docker-up docker-down clean
 
 PY := .venv/bin/python
 PIP := .venv/bin/pip
-STREAMLIT := .venv/bin/streamlit
 
 install:
 	python3.12 -m venv .venv
@@ -34,10 +33,9 @@ test:
 coverage:
 	$(PY) -m pytest -m "not llm" --cov=src --cov-report=term-missing --cov-report=html
 
-# Regression eval over case_law/regression_dataset/ (real LLM calls, subscription
-# auth). `pytest -m llm` collected nothing (no llm-marked tests), so run the CLI
-# evaluator that the README describes. NOT a CI target — the GitHub runner has
-# no authenticated `claude` CLI; the regression-eval.yml workflow was removed.
+# Regression eval over case_law/regression_dataset/ (real LLM calls; requires
+# GEMINI_API_KEY or Vertex ADC). NOT a CI target — GitHub runners have no LLM
+# credentials configured.
 eval:
 	$(PY) -m pharma_ad_compliance.cli eval
 
@@ -52,8 +50,14 @@ demo:
 demo-static:
 	$(PY) -c "import json, pathlib; p = pathlib.Path('demo_output/sample_report.json'); print(p.read_text() if p.exists() else 'Run make demo first to generate a snapshot.')"
 
-streamlit:
-	$(STREAMLIT) run src/pharma_ad_compliance/app.py
+serve:
+	$(PY) -m pharma_ad_compliance.cli serve --reload
+
+docker-up:
+	docker compose up --build -d
+
+docker-down:
+	docker compose down
 
 clean:
 	rm -rf .venv .pytest_cache .ruff_cache .mypy_cache dist build *.egg-info

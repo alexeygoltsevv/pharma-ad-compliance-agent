@@ -23,7 +23,7 @@ from ..schemas import (
     TextCreative,
     UrlCreative,
 )
-from ._llm import run_json
+from ._llm import FAST_MODEL, run_json
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +43,7 @@ _PDF_MAX_PAGE_MEGAPIXELS = 50
 # Resource caps — bound cost (Vision calls) and memory (rasterization) on adversarial input.
 _PDF_MAX_PAGES = int(os.environ.get("PHARMA_AD_PDF_MAX_PAGES", "30"))
 _PDF_MAX_OCR_PAGES = int(os.environ.get("PHARMA_AD_PDF_MAX_OCR_PAGES", "15"))
-_MAX_FILE_BYTES = int(os.environ.get("PHARMA_AD_MAX_FILE_BYTES", str(20 * 1024 * 1024)))  # 20 MB
+MAX_FILE_BYTES = int(os.environ.get("PHARMA_AD_MAX_FILE_BYTES", str(20 * 1024 * 1024)))  # 20 MB
 
 _URL_FETCH_TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 _URL_MAX_BYTES = int(os.environ.get("PHARMA_AD_URL_MAX_BYTES", str(5 * 1024 * 1024)))  # 5 MB
@@ -61,7 +61,7 @@ _ALLOW_PRIVATE_URLS = os.environ.get("PHARMA_AD_ALLOW_PRIVATE_URLS", "").strip()
 _PRIVATE_URLS_WARNED = False
 _HTML_TAGS_TO_STRIP = ("script", "style", "noscript", "iframe", "svg", "footer", "header", "nav")
 # Landing pages routinely yield 10–20 KB of text after strip (carousels, FAQ, reviews).
-# Sonnet on that much input takes 60–90s per checker call → 8 calls × 5-parallel = ~3 min.
+# Large inputs slow down parallel rule-checker calls and inflate token usage.
 # Cap to keep checks fast; ad claims and disclaimers are almost always above the fold.
 _URL_TEXT_LIMIT = int(os.environ.get("PHARMA_AD_URL_TEXT_LIMIT", "8000"))
 
@@ -132,10 +132,10 @@ def _check_file_size(path: Path, kind: str) -> None:
         size = path.stat().st_size
     except OSError as e:
         raise ParserInputError(f"Не удалось прочитать файл: {e}") from e
-    if size > _MAX_FILE_BYTES:
+    if size > MAX_FILE_BYTES:
         raise ParserInputError(
             f"{kind} слишком большой: {size // (1024 * 1024)} МБ "
-            f"(лимит {_MAX_FILE_BYTES // (1024 * 1024)} МБ)."
+            f"(лимит {MAX_FILE_BYTES // (1024 * 1024)} МБ)."
         )
 
 
@@ -281,16 +281,12 @@ async def _fetch_url(url: str) -> tuple[str, str, int]:
 
 
 async def _ocr_image_bytes(*, data: bytes, media_type: str, hint: str = "изображения") -> str:
-    """Run Claude Vision OCR over a single image blob.
-
-    The image is sent as a real content block via `run_json(images=...)`; an
-    earlier version inlined it as a markdown data URL in the text prompt, which
-    the CLI never decoded — the model saw no image and hallucinated.
-    """
+    """Run Vision OCR over a single image blob using the fast model."""
     result = await run_json(
         prompt=f"Извлеки весь текст с {hint}.",
         system_prompt=_VISION_SYSTEM_PROMPT,
         schema=_OcrResult,
+        model=FAST_MODEL,
         images=[(media_type, data)],
     )
     return result.text
@@ -302,7 +298,7 @@ async def _parse_pdf(pdf_path: Path) -> tuple[str, dict[str, str]]:
     Strategy: first try the embedded text layer (PyMuPDF). If a page yields too
     little text (< `_PDF_MIN_CHARS_PER_PAGE`), that page is likely image-only
     (designer-exported mockup, scan) — re-render it at `_PDF_RENDER_DPI` and pass
-    through Claude Vision. Image-only pages are OCR'd concurrently (bounded by the
+    through Vision OCR (`FAST_MODEL`). Image-only pages are OCR'd concurrently (bounded by the
     shared LLM semaphore) and stitched back in document order.
     """
     doc = pymupdf.open(pdf_path)

@@ -2,16 +2,7 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    DEBIAN_FRONTEND=noninteractive
-
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends curl ca-certificates gnupg && \
-    curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && \
-    apt-get install -y --no-install-recommends nodejs && \
-    npm install -g @anthropic-ai/claude-code && \
-    apt-get purge -y --auto-remove curl gnupg && \
-    rm -rf /var/lib/apt/lists/* /root/.npm
+    PIP_DISABLE_PIP_VERSION_CHECK=1
 
 WORKDIR /app
 
@@ -21,22 +12,16 @@ RUN pip install --no-cache-dir -r requirements.lock
 COPY src ./src
 COPY case_law ./case_law
 COPY docs ./docs
-COPY .streamlit ./.streamlit
 
-RUN pip install --no-cache-dir --no-deps -e .
+RUN pip install --no-cache-dir --no-deps .
 
-# Non-root user: the `claude` CLI refuses --dangerously-skip-permissions
-# (the SDK's permission_mode="bypassPermissions") when run as root, which
-# breaks every agent LLM call. Streamlit serves fine on port 8501 as non-root.
 RUN useradd --create-home --shell /bin/bash --uid 1000 app && \
     chown -R app:app /app
 USER app
 
 EXPOSE 8501
 
-CMD ["streamlit", "run", "src/pharma_ad_compliance/app.py", \
-     "--server.port=8501", \
-     "--server.address=0.0.0.0", \
-     "--server.headless=true", \
-     "--server.fileWatcherType=none", \
-     "--browser.gatherUsageStats=false"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8501/api/v1/health', timeout=3)"]
+
+CMD ["uvicorn", "pharma_ad_compliance.server:app", "--host", "0.0.0.0", "--port", "8501"]

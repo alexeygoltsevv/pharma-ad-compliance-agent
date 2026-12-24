@@ -1,21 +1,32 @@
 """CLI smoke tests — never touch the LLM, just exercise Typer wiring."""
 from __future__ import annotations
 
+import io
 import json
 import re
+import sys
+import types
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from rich.console import Console
 from typer.testing import CliRunner
 
+from pharma_ad_compliance import cli as cli_mod
+from pharma_ad_compliance.agents.parser_agent import ParserInputError
 from pharma_ad_compliance.cli import app
 from pharma_ad_compliance.schemas import (
     ComplianceReport,
     DrugClass,
+    PipelineEvent,
     RewriteScore,
     RewriteVariant,
+    RuleId,
+    Severity,
+    Violation,
 )
+from pharma_ad_compliance.service import CheckResult, ComplianceService
 
 # Typer's Rich-formatted --help can split flags with ANSI sequences
 # (e.g. "--variants" → "-" + ESC[...] + "-variants"), which breaks naive
@@ -74,6 +85,15 @@ def _fake_report_with_variants(frames: tuple[str, ...]) -> ComplianceReport:
     )
 
 
+def _fake_check_result(report: ComplianceReport) -> CheckResult:
+    return CheckResult(
+        report=report,
+        elapsed_s=0.1,
+        annotated_segments=[],
+        variant_diffs={},
+    )
+
+
 @pytest.fixture
 def runner() -> CliRunner:
     return CliRunner()
@@ -84,6 +104,14 @@ def test_root_help(runner: CliRunner) -> None:
     assert result.exit_code == 0
     out = _plain(result.stdout).lower()
     assert "compliance" in out or "usage" in out
+
+
+def test_cli_help_lists_check_eval_and_serve(runner: CliRunner) -> None:
+    result = runner.invoke(app, ["--help"])
+    assert result.exit_code == 0
+    out = _plain(result.stdout)
+    for cmd in ("check", "eval", "serve"):
+        assert cmd in out
 
 
 def test_check_help_lists_input_options(runner: CliRunner) -> None:
@@ -100,17 +128,18 @@ def test_check_with_no_input_fails(runner: CliRunner) -> None:
     assert result.exit_code != 0
 
 
-def test_check_with_text_invokes_pipeline_and_writes_out(
+def test_check_with_text_invokes_service_and_writes_out(
     runner: CliRunner, tmp_path: Path, monkeypatch
 ) -> None:
-    """Monkeypatch pipeline.run_compliance to dodge the LLM; verify JSON is written."""
+    """Stub ComplianceService.check_text to dodge the LLM; verify JSON is written."""
+    captured: dict[str, object] = {}
 
-    async def fake_run_compliance(*_args, **_kwargs) -> ComplianceReport:
-        return _fake_report()
+    async def fake_check_text(self, text: str, **kwargs) -> CheckResult:
+        captured["text"] = text
+        captured["include_rewrite"] = kwargs.get("include_rewrite")
+        return _fake_check_result(_fake_report())
 
-    monkeypatch.setattr(
-        "pharma_ad_compliance.cli.run_compliance", fake_run_compliance
-    )
+    monkeypatch.setattr(ComplianceService, "check_text", fake_check_text)
 
     out_path = tmp_path / "report.json"
     result = runner.invoke(
@@ -125,10 +154,281 @@ def test_check_with_text_invokes_pipeline_and_writes_out(
         ],
     )
     assert result.exit_code == 0, result.stdout
+    assert captured["text"] == "Какой-то текст"
+    assert captured["include_rewrite"] is False
     assert out_path.exists()
     payload = json.loads(out_path.read_text(encoding="utf-8"))
     assert payload["source_kind"] == "text"
     assert payload["drug_class"] == "OTC"
+
+
+def test_cli_check_exports_markdown_when_format_md(
+    runner: CliRunner, tmp_path: Path, monkeypatch
+) -> None:
+    async def fake_check_text(self, text: str, **kwargs) -> CheckResult:
+        return _fake_check_result(_fake_report())
+
+    monkeypatch.setattr(ComplianceService, "check_text", fake_check_text)
+
+    out_path = tmp_path / "report.md"
+    result = runner.invoke(
+        app,
+        [
+            "check",
+            "--text",
+            "Какой-то текст",
+            "--out",
+            str(out_path),
+            "--format",
+            "md",
+        ],
+    )
+    assert result.exit_code == 0, result.stdout
+    assert out_path.exists()
+    content = out_path.read_text(encoding="utf-8")
+    assert "# Отчёт о комплаенс-проверке" in content
+
+
+@pytest.mark.parametrize(
+    ("fmt", "needle"),
+    [
+        ("json", '"source_kind": "text"'),
+        ("md", "# Отчёт о комплаенс-проверке"),
+        ("html", "<!DOCTYPE html>"),
+        ("txt", "ОТЧЁТ О КОМПЛАЕНС-ПРОВЕРКЕ"),
+    ],
+)
+def test_cli_check_exports_all_formats(
+    runner: CliRunner, tmp_path: Path, monkeypatch, fmt: str, needle: str
+) -> None:
+    async def fake_check_text(self, text: str, **kwargs) -> CheckResult:
+        return _fake_check_result(_fake_report())
+
+    monkeypatch.setattr(ComplianceService, "check_text", fake_check_text)
+
+    out_path = tmp_path / f"report.{fmt}"
+    result = runner.invoke(
+        app,
+        ["check", "--text", "Какой-то текст", "--out", str(out_path), "--format", fmt],
+    )
+    assert result.exit_code == 0, result.stdout
+    assert needle in out_path.read_text(encoding="utf-8")
+
+
+def test_cli_check_format_non_json_without_out_prints_export(
+    runner: CliRunner, monkeypatch
+) -> None:
+    async def fake_check_text(self, text: str, **kwargs) -> CheckResult:
+        return _fake_check_result(_fake_report())
+
+    monkeypatch.setattr(ComplianceService, "check_text", fake_check_text)
+
+    result = runner.invoke(
+        app,
+        ["check", "--text", "Какой-то текст", "--format", "md"],
+    )
+    assert result.exit_code == 0, result.stdout
+    assert "# Отчёт о комплаенс-проверке" in result.stdout
+
+
+def test_cli_check_rejects_invalid_format(runner: CliRunner, monkeypatch) -> None:
+    async def fake_check_text(self, text: str, **kwargs) -> CheckResult:
+        return _fake_check_result(_fake_report())
+
+    monkeypatch.setattr(ComplianceService, "check_text", fake_check_text)
+
+    result = runner.invoke(app, ["check", "--text", "x", "--format", "xml"])
+    assert result.exit_code == 2
+    combined = _plain(result.stdout + getattr(result, "stderr", "")).lower()
+    assert "xml" in combined and "format" in combined
+
+
+@pytest.mark.parametrize(
+    ("flag", "filename", "expected_kind"),
+    [
+        ("--image", "banner.png", "image"),
+        ("--pdf", "deck.pdf", "pdf"),
+    ],
+)
+def test_cli_check_file_inputs_call_check_bytes(
+    runner: CliRunner, tmp_path: Path, monkeypatch, flag: str, filename: str, expected_kind: str
+) -> None:
+    captured: dict[str, object] = {}
+
+    async def fake_check_bytes(self, data: bytes, **kwargs) -> CheckResult:
+        captured["data"] = data
+        captured["filename"] = kwargs.get("filename")
+        captured["kind"] = kwargs.get("kind")
+        return _fake_check_result(_fake_report())
+
+    monkeypatch.setattr(ComplianceService, "check_bytes", fake_check_bytes)
+
+    file_path = tmp_path / filename
+    file_path.write_bytes(b"fake-bytes")
+    result = runner.invoke(app, ["check", flag, str(file_path)])
+    assert result.exit_code == 0, result.stdout
+    assert captured == {"data": b"fake-bytes", "filename": filename, "kind": expected_kind}
+
+
+def test_cli_check_surfaces_parser_input_error_and_exits_1(
+    runner: CliRunner, tmp_path: Path, monkeypatch
+) -> None:
+    async def fake_check_bytes(self, data: bytes, **kwargs) -> CheckResult:
+        raise ParserInputError("Неподдерживаемый формат файла.")
+
+    monkeypatch.setattr(ComplianceService, "check_bytes", fake_check_bytes)
+
+    bad_file = tmp_path / "notes.bmp"
+    bad_file.write_bytes(b"bad")
+    result = runner.invoke(app, ["check", "--image", str(bad_file)])
+    assert result.exit_code == 1
+    combined = _plain(result.stdout + getattr(result, "stderr", ""))
+    assert "Неподдерживаемый формат файла." in combined
+
+
+def test_cli_check_missing_file_exits_1(runner: CliRunner, tmp_path: Path) -> None:
+    missing = tmp_path / "does-not-exist.png"
+    result = runner.invoke(app, ["check", "--image", str(missing)])
+    assert result.exit_code == 1
+    combined = _plain(result.stdout + getattr(result, "stderr", ""))
+    assert "Не удалось прочитать файл" in combined
+
+
+def test_cli_check_wires_on_progress_callback(runner: CliRunner, monkeypatch) -> None:
+    received_callback = False
+
+    async def fake_check_text(self, text: str, **kwargs) -> CheckResult:
+        nonlocal received_callback
+        cb = kwargs.get("on_progress")
+        if cb is not None:
+            received_callback = True
+            cb(
+                PipelineEvent(
+                    stage="checkers",
+                    status="progress",
+                    message="Running [art24_other] checker",
+                    progress_pct=50,
+                    elapsed_s=1.2,
+                )
+            )
+        return _fake_check_result(_fake_report())
+
+    monkeypatch.setattr(ComplianceService, "check_text", fake_check_text)
+
+    result = runner.invoke(app, ["check", "--text", "Какой-то текст"])
+    assert result.exit_code == 0, result.stdout
+    assert received_callback is True
+
+
+def test_cli_render_shows_partial_results_warning_when_failed_checkers_present(
+    monkeypatch,
+) -> None:
+    buf = io.StringIO()
+    test_console = Console(file=buf, width=120, no_color=True)
+    monkeypatch.setattr(cli_mod, "console", test_console)
+
+    report = ComplianceReport(
+        source_kind="text",
+        drug_class=DrugClass.OTC,
+        extracted_text="заглушка",
+        violations=[],
+        diagnostics={"failed_checkers": ["art24_other"]},
+        generated_at=datetime.now(UTC),
+    )
+    cli_mod._render(report)
+    rendered = buf.getvalue()
+    assert "art24_other" in rendered
+    assert "Частичный результат" in rendered
+
+
+def test_cli_render_escapes_rich_markup_in_untrusted_text(monkeypatch) -> None:
+    buf = io.StringIO()
+    test_console = Console(file=buf, width=200, no_color=True)
+    monkeypatch.setattr(cli_mod, "console", test_console)
+
+    report = ComplianceReport(
+        source_kind="text",
+        drug_class=DrugClass.OTC,
+        extracted_text="заглушка",
+        violations=[
+            Violation(
+                rule_id=RuleId.ART24_P3_NO_SIDE_EFFECTS,
+                severity=Severity.CRITICAL,
+                quote="[red]danger[/red]",
+                explanation="bad [bold]claim[/bold]",
+                suggested_fix="use [italic]safe[/italic]",
+            ),
+            Violation(
+                rule_id=RuleId.ART24_P5_MANDATORY_DISCLAIMER,
+                severity=Severity.CRITICAL,
+                quote=None,
+                explanation="missing disclaimer",
+            ),
+        ],
+        rewrite_variants=(
+            RewriteVariant(
+                text="Rewrite with [red]danger[/red] and [bold]tag[/bold]",
+                frame="mechanism",
+                compliance_passed=True,
+            ),
+        ),
+        generated_at=datetime.now(UTC),
+    )
+    cli_mod._render(report)
+    rendered = buf.getvalue()
+    assert "[red]danger[/red]" in rendered
+    assert "bad [bold]claim[/bold]" in rendered
+    assert "use [italic]safe[/italic]" in rendered
+    assert "Rewrite with [red]danger[/red] and [bold]tag[/bold]" in rendered
+    assert "(absence)" in rendered
+    assert "[dim]" not in rendered
+
+    # Also verify legacy rewritten_text fallback is escaped.
+    buf2 = io.StringIO()
+    monkeypatch.setattr(cli_mod, "console", Console(file=buf2, width=200, no_color=True))
+    fallback_report = ComplianceReport(
+        source_kind="text",
+        drug_class=DrugClass.OTC,
+        extracted_text="заглушка",
+        violations=[],
+        rewritten_text="Fallback [red]danger[/red] text",
+        generated_at=datetime.now(UTC),
+    )
+    cli_mod._render(fallback_report)
+    assert "Fallback [red]danger[/red] text" in buf2.getvalue()
+
+
+def test_cli_serve_invokes_uvicorn(runner: CliRunner, monkeypatch) -> None:
+    calls: list[dict[str, object]] = []
+
+    def fake_run(target: str, **kwargs) -> None:
+        calls.append({"target": target, **kwargs})
+
+    fake_uvicorn = types.SimpleNamespace(run=fake_run)
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+
+    result = runner.invoke(app, ["serve"])
+    assert result.exit_code == 0, result.stdout
+    assert calls == [
+        {
+            "target": "pharma_ad_compliance.server:app",
+            "host": "127.0.0.1",
+            "port": 8501,
+            "reload": False,
+        }
+    ]
+
+    calls.clear()
+    result = runner.invoke(app, ["serve", "--host", "0.0.0.0", "--port", "9000", "--reload"])
+    assert result.exit_code == 0, result.stdout
+    assert calls == [
+        {
+            "target": "pharma_ad_compliance.server:app",
+            "host": "0.0.0.0",
+            "port": 9000,
+            "reload": True,
+        }
+    ]
 
 
 def test_eval_help(runner: CliRunner) -> None:
@@ -148,13 +448,11 @@ def test_check_with_variants_1_passes_single_frame(
 ) -> None:
     captured: dict[str, object] = {}
 
-    async def fake_run_compliance(*_args, **kwargs) -> ComplianceReport:
-        captured["rewrite_frames"] = kwargs.get("rewrite_frames")
-        return _fake_report_with_variants(("mechanism",))
+    async def fake_check_text(self, text: str, **kwargs) -> CheckResult:
+        captured["variants"] = kwargs.get("variants")
+        return _fake_check_result(_fake_report_with_variants(("mechanism",)))
 
-    monkeypatch.setattr(
-        "pharma_ad_compliance.cli.run_compliance", fake_run_compliance
-    )
+    monkeypatch.setattr(ComplianceService, "check_text", fake_check_text)
     out_path = tmp_path / "report.json"
     result = runner.invoke(
         app,
@@ -165,7 +463,7 @@ def test_check_with_variants_1_passes_single_frame(
         ],
     )
     assert result.exit_code == 0, result.stdout
-    assert captured["rewrite_frames"] == ("mechanism",)
+    assert captured["variants"] == 1
     payload = json.loads(out_path.read_text(encoding="utf-8"))
     assert isinstance(payload["rewrite_variants"], list)
     assert len(payload["rewrite_variants"]) == 1
@@ -177,13 +475,11 @@ def test_check_with_variants_3_passes_all_frames(
 ) -> None:
     captured: dict[str, object] = {}
 
-    async def fake_run_compliance(*_args, **kwargs) -> ComplianceReport:
-        captured["rewrite_frames"] = kwargs.get("rewrite_frames")
-        return _fake_report_with_variants(("mechanism", "jtbd", "benefit"))
+    async def fake_check_text(self, text: str, **kwargs) -> CheckResult:
+        captured["variants"] = kwargs.get("variants")
+        return _fake_check_result(_fake_report_with_variants(("mechanism", "jtbd", "benefit")))
 
-    monkeypatch.setattr(
-        "pharma_ad_compliance.cli.run_compliance", fake_run_compliance
-    )
+    monkeypatch.setattr(ComplianceService, "check_text", fake_check_text)
     out_path = tmp_path / "report.json"
     result = runner.invoke(
         app,
@@ -194,7 +490,7 @@ def test_check_with_variants_3_passes_all_frames(
         ],
     )
     assert result.exit_code == 0, result.stdout
-    assert captured["rewrite_frames"] == ("mechanism", "jtbd", "benefit")
+    assert captured["variants"] == 3
     payload = json.loads(out_path.read_text(encoding="utf-8"))
     assert len(payload["rewrite_variants"]) == 3
     assert {v["frame"] for v in payload["rewrite_variants"]} == {
@@ -206,11 +502,10 @@ def test_check_with_variants_out_of_range_rejected(
     runner: CliRunner, monkeypatch
 ) -> None:
     """Typer min/max validators must reject 0 and 4."""
-    async def fake_run_compliance(*_args, **_kwargs) -> ComplianceReport:
-        return _fake_report()
-    monkeypatch.setattr(
-        "pharma_ad_compliance.cli.run_compliance", fake_run_compliance
-    )
+    async def fake_check_text(self, text: str, **kwargs) -> CheckResult:
+        return _fake_check_result(_fake_report())
+
+    monkeypatch.setattr(ComplianceService, "check_text", fake_check_text)
     for bad in ("0", "4"):
         result = runner.invoke(app, ["check", "--text", "x", "--variants", bad])
         assert result.exit_code != 0, f"--variants {bad} should be rejected"

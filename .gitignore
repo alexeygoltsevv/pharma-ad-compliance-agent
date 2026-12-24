@@ -17,11 +17,11 @@ env/
 
 # Environment
 .env
-.env.local
-claude-auth.env
+.env.*
+!.env.example
 
-# Streamlit
-.streamlit/secrets.toml
+# Local scratch
+.superpowers/
 
 # IDE
 .vscode/

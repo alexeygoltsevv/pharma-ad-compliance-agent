@@ -9,10 +9,10 @@ from __future__ import annotations
 from pydantic import BaseModel, Field
 
 from ..schemas import DrugClass, ParsedCreative
-from ._llm import HAIKU_MODEL, run_json
+from ._llm import FAST_MODEL, run_json
 
-# Простая 4-вариантная классификация — Haiku справится не хуже Sonnet, но в ~3 раза быстрее.
-_MODEL = HAIKU_MODEL
+# Простая 4-вариантная классификация — быстрая модель справляется не хуже основной.
+_MODEL = FAST_MODEL
 
 _SYSTEM_PROMPT = """\
 Ты — фарма-аналитик, специализирующийся на регуляторике рекламы ЛС в России.

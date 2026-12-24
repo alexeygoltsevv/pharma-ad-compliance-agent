@@ -1,6 +1,6 @@
 """Quality agent — scores a rewrite variant against a 5-criterion rubric.
 
-Runs as a separate Haiku pass after the editor + compliance recheck so the
+Runs as a separate fast-model pass after the editor + compliance recheck so the
 score reflects the final text the user will see. The pipeline calls this
 best-effort per variant; a failure here leaves `RewriteVariant.quality_score`
 None and never aborts the report.
@@ -17,11 +17,11 @@ from typing import Any
 from pydantic import ValidationError
 
 from ..schemas import REWRITE_SCORE_KEYS, RewriteScore
-from ._llm import HAIKU_MODEL, LLMOutputError, _collect_text, _extract_json
+from ._llm import FAST_MODEL, LLMOutputError, _collect_text, _extract_json
 
 logger = logging.getLogger(__name__)
 
-_MODEL = HAIKU_MODEL
+_MODEL = FAST_MODEL
 
 # Static system prompt — the rubric itself. Cached so we don't re-read the
 # Markdown file on every pipeline call (3 variants per creative would otherwise

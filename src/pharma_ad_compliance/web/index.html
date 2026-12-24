@@ -1,0 +1,688 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>ФармКомплаенс — Проверка рекламы по ст. 24 ФЗ-38</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("pharma_ad_theme");
+        var theme = saved === "dark" || saved === "light"
+          ? saved
+          : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+        document.documentElement.setAttribute("data-theme", theme);
+      } catch (_err) {
+        document.documentElement.setAttribute("data-theme", "light");
+      }
+    })();
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#workspace-main">Перейти к проверке</a>
+
+  <!-- Top Header -->
+  <header class="topbar" role="banner">
+    <div class="topbar-left">
+      <button
+        type="button"
+        id="sidebar-toggle"
+        class="icon-btn mobile-only"
+        aria-label="Открыть панель навигации"
+        aria-expanded="false"
+        aria-controls="sidebar"
+      >
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="3" y1="6" x2="21" y2="6"></line>
+          <line x1="3" y1="12" x2="21" y2="12"></line>
+          <line x1="3" y1="18" x2="21" y2="18"></line>
+        </svg>
+      </button>
+
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 2L4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z"></path>
+            <path d="M9 12l2 2 4-4"></path>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">ФармКомплаенс</span>
+          <span class="brand-sub">Анализатор рекламы ЛС · ст. 24 ФЗ-38</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="topbar-right">
+      <div id="health-pill" class="status-pill" title="Состояние локального сервера" role="status" aria-live="polite">
+        <span id="health-dot" class="status-dot status-dot--loading" aria-hidden="true"></span>
+        <span id="health-label">Подключение…</span>
+      </div>
+
+      <div id="kb-pill" class="meta-pill" title="Количество утверждённых отчётов в базе знаний">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+          <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+        </svg>
+        <span>База знаний:</span>
+        <strong id="kb-count" class="tabular">0</strong>
+      </div>
+
+      <button
+        type="button"
+        id="token-btn"
+        class="icon-btn"
+        title="Настроить Bearer-токен доступа (если задан PHARMA_AD_API_TOKEN)"
+        aria-label="Настроить токен доступа"
+      >
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="7.5" cy="15.5" r="4.5"></circle>
+          <path d="M21 2l-9.6 9.6"></path>
+          <path d="M15.5 7.5l3 3"></path>
+        </svg>
+      </button>
+
+      <button
+        type="button"
+        id="theme-toggle"
+        class="icon-btn"
+        aria-label="Переключить тему оформления"
+        title="Светлая / тёмная тема"
+      >
+        <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"></circle>
+          <line x1="12" y1="2" x2="12" y2="4"></line>
+          <line x1="12" y1="20" x2="12" y2="22"></line>
+          <line x1="4.93" y1="4.93" x2="6.34" y2="6.34"></line>
+          <line x1="17.66" y1="17.66" x2="19.07" y2="19.07"></line>
+          <line x1="2" y1="12" x2="4" y2="12"></line>
+          <line x1="20" y1="12" x2="22" y2="12"></line>
+          <line x1="4.93" y1="19.07" x2="6.34" y2="17.66"></line>
+          <line x1="17.66" y1="6.34" x2="19.07" y2="4.93"></line>
+        </svg>
+        <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+        </svg>
+      </button>
+    </div>
+  </header>
+
+  <div id="sidebar-backdrop" class="sidebar-backdrop" hidden></div>
+
+  <div class="app-shell">
+    <!-- Sidebar -->
+    <aside id="sidebar" class="sidebar" aria-label="Навигация и справочник">
+      <section class="sidebar-section">
+        <div class="sidebar-section-head">
+          <h2 class="sidebar-heading">О системе</h2>
+          <span id="app-version" class="version-chip">v—</span>
+        </div>
+        <p class="sidebar-desc">
+          Мультиагентная проверка рекламы лекарственных средств на соответствие
+          <strong>ФЗ-38 «О рекламе», ст. 24</strong>. Поддержка текста, баннеров,
+          ссылок и PDF-макетов.
+        </p>
+        <dl class="model-meta">
+          <div>
+            <dt>Основная модель</dt>
+            <dd id="meta-main-model" class="mono">—</dd>
+          </div>
+          <div>
+            <dt>Быстрая модель</dt>
+            <dd id="meta-fast-model" class="mono">—</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="sidebar-section">
+        <div class="sidebar-section-head">
+          <h2 class="sidebar-heading">История сессии</h2>
+          <span id="history-count" class="count-chip tabular">0</span>
+        </div>
+        <div id="history-list" class="history-list" role="list">
+          <p class="history-empty">Завершённые проверки появятся здесь для быстрого переключения.</p>
+        </div>
+      </section>
+
+      <section class="sidebar-section">
+        <details class="ref-details">
+          <summary class="ref-summary">
+            <span>Справочник ст. 24 ФЗ-38</span>
+            <svg class="chevron" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9"></polyline>
+            </svg>
+          </summary>
+          <ul id="art24-ref-list" class="ref-list"></ul>
+          <div class="ref-classes">
+            <div class="ref-class-item"><strong>Rx:</strong> только проф. аудитория (ч. 8)</div>
+            <div class="ref-class-item"><strong>OTC:</strong> с соблюдением ст. 24 и ч. 7</div>
+            <div class="ref-class-item"><strong>БАД:</strong> ст. 25, без обещаний излечения</div>
+          </div>
+        </details>
+      </section>
+
+      <footer class="sidebar-footer">
+        <a href="https://fas.gov.ru" target="_blank" rel="noopener noreferrer">fas.gov.ru</a>
+        <span aria-hidden="true">·</span>
+        <span>Локальный режим без CDN</span>
+      </footer>
+    </aside>
+
+    <!-- Main Workspace -->
+    <main id="workspace-main" class="workspace">
+      <!-- Input Card -->
+      <section class="card input-card" aria-labelledby="input-heading">
+        <div class="card-head">
+          <div>
+            <h1 id="input-heading" class="page-title">Проверка рекламного креатива</h1>
+            <p class="page-subtitle">
+              Загрузите материал или выберите демо-пресет — 6 параллельных чекеров,
+              подбор прецедентов ФАС и compliant-варианты переписки.
+            </p>
+          </div>
+          <button
+            type="button"
+            id="input-collapse-btn"
+            class="ghost-btn"
+            aria-expanded="true"
+            aria-controls="input-card-body"
+            hidden
+          >
+            Свернуть форму
+          </button>
+        </div>
+
+        <div id="input-card-body" class="input-card-body">
+          <!-- Presets row -->
+          <div class="presets-bar">
+            <span class="presets-label">Быстрый старт:</span>
+            <div id="presets-container" class="presets-pills" aria-live="polite">
+              <span class="preset-skeleton">Загрузка пресетов…</span>
+            </div>
+          </div>
+
+          <!-- Segmented Mode Tabs -->
+          <div class="segmented-tabs" role="tablist" aria-label="Тип входных данных">
+            <button type="button" class="seg-tab is-active" role="tab" id="tab-text" data-mode="text" aria-selected="true" aria-controls="panel-text">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                <polyline points="14 2 14 8 20 8"></polyline>
+                <line x1="8" y1="13" x2="16" y2="13"></line>
+                <line x1="8" y1="17" x2="13" y2="17"></line>
+              </svg>
+              <span>Текст</span>
+            </button>
+            <button type="button" class="seg-tab" role="tab" id="tab-image" data-mode="image" aria-selected="false" aria-controls="panel-image" tabindex="-1">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect>
+                <circle cx="8.5" cy="8.5" r="1.5"></circle>
+                <polyline points="21 15 16 10 5 21"></polyline>
+              </svg>
+              <span>Баннер</span>
+            </button>
+            <button type="button" class="seg-tab" role="tab" id="tab-url" data-mode="url" aria-selected="false" aria-controls="panel-url" tabindex="-1">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"></path>
+                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"></path>
+              </svg>
+              <span>Ссылка</span>
+            </button>
+            <button type="button" class="seg-tab" role="tab" id="tab-pdf" data-mode="pdf" aria-selected="false" aria-controls="panel-pdf" tabindex="-1">
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                <polyline points="14 2 14 8 20 8"></polyline>
+                <path d="M9 15h6"></path>
+              </svg>
+              <span>PDF</span>
+            </button>
+          </div>
+
+          <!-- Input Panels -->
+          <div id="panel-text" class="tab-panel" role="tabpanel" aria-labelledby="tab-text">
+            <label for="input-text" class="sr-only">Текст рекламного объявления</label>
+            <textarea
+              id="input-text"
+              class="text-input"
+              rows="5"
+              placeholder="Вставьте сюда текст объявления, баннера, поста или фрагмента лендинга…"
+            ></textarea>
+            <div class="field-meta">
+              <span id="text-char-count" class="muted tabular">0 символов</span>
+              <span class="muted">Совет: Ctrl/Cmd + Enter для запуска</span>
+            </div>
+          </div>
+
+          <div id="panel-image" class="tab-panel" role="tabpanel" aria-labelledby="tab-image" hidden>
+            <div id="image-preset-chip" class="preset-banner-chip" hidden>
+              <div class="file-chip-info">
+                <span class="chip-badge">Демо-пресет</span>
+                <strong id="image-preset-name"></strong>
+                <span id="image-preset-desc" class="muted"></span>
+              </div>
+              <button type="button" id="clear-image-preset" class="ghost-btn ghost-btn--sm">Убрать</button>
+            </div>
+
+            <div id="image-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Загрузить изображение баннера">
+              <input id="image-file-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif,.png,.jpg,.jpeg,.webp,.gif" hidden>
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="17 8 12 3 7 8"></polyline>
+                <line x1="12" y1="3" x2="12" y2="15"></line>
+              </svg>
+              <p class="dropzone-title">Перетащите баннер сюда или нажмите для выбора</p>
+              <p class="dropzone-hint">PNG, JPG, WEBP, GIF · до 20 МБ · текст извлекается через Vision OCR</p>
+            </div>
+
+            <div id="image-preview-wrap" class="upload-preview" hidden>
+              <img id="image-preview-img" class="preview-thumb" alt="Предпросмотр загруженного баннера">
+              <div class="upload-preview-meta">
+                <strong id="image-preview-name"></strong>
+                <span id="image-preview-size" class="muted tabular"></span>
+                <button type="button" id="clear-image-file" class="ghost-btn ghost-btn--sm">Удалить файл</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="panel-url" class="tab-panel" role="tabpanel" aria-labelledby="tab-url" hidden>
+            <label for="input-url" class="field-label">Ссылка на лендинг или страницу с рекламой</label>
+            <input
+              id="input-url"
+              type="text"
+              class="single-input"
+              inputmode="url"
+              placeholder="https://example.com/landing (можно без https://)"
+            >
+            <p class="field-hint">Проверяются только публичные http(s)-адреса. Внутренние и локальные IP заблокированы.</p>
+          </div>
+
+          <div id="panel-pdf" class="tab-panel" role="tabpanel" aria-labelledby="tab-pdf" hidden>
+            <div id="pdf-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Загрузить PDF-файл">
+              <input id="pdf-file-input" type="file" accept="application/pdf,.pdf" hidden>
+              <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                <polyline points="14 2 14 8 20 8"></polyline>
+                <path d="M12 18v-6"></path>
+                <path d="M9 15l3-3 3 3"></path>
+              </svg>
+              <p class="dropzone-title">Перетащите PDF-файл сюда или нажмите для выбора</p>
+              <p class="dropzone-hint">Статьи, макеты лендингов и email-рассылок · до 20 МБ</p>
+            </div>
+
+            <div id="pdf-chip" class="file-chip" hidden>
+              <div class="file-chip-info">
+                <span class="chip-badge">PDF</span>
+                <strong id="pdf-file-name"></strong>
+                <span id="pdf-file-size" class="muted tabular"></span>
+              </div>
+              <button type="button" id="clear-pdf-file" class="ghost-btn ghost-btn--sm">Удалить</button>
+            </div>
+          </div>
+
+          <div id="input-error-banner" class="alert alert-error" role="alert" hidden>
+            <div class="alert-content">
+              <strong id="input-error-title">Ошибка проверки</strong>
+              <p id="input-error-message"></p>
+            </div>
+            <div class="alert-actions">
+              <button type="button" id="error-token-btn" class="ghost-btn ghost-btn--sm" hidden>Ввести токен</button>
+              <button type="button" id="input-error-close" class="icon-btn icon-btn--sm" aria-label="Скрыть сообщение об ошибке">×</button>
+            </div>
+          </div>
+
+          <!-- Options & Submit Row -->
+          <div class="controls-row">
+            <div class="options-group">
+              <label class="checkbox-label">
+                <input type="checkbox" id="opt-include-rewrite" checked>
+                <span>Сгенерировать compliant-варианты</span>
+              </label>
+              <label class="select-label">
+                <span>Вариантов:</span>
+                <select id="opt-variants" class="compact-select">
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="3" selected>3</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="submit-group">
+              <button type="button" id="cancel-run-btn" class="ghost-btn" hidden>Остановить</button>
+              <button type="button" id="run-btn" class="primary-btn" disabled>
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+                  <polygon points="6 4 20 12 6 20 6 4"></polygon>
+                </svg>
+                <span id="run-btn-label">Запустить проверку</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Live SSE Progress Stepper -->
+      <section id="progress-card" class="card progress-card" aria-live="polite" hidden>
+        <div class="progress-head">
+          <div class="progress-title-wrap">
+            <span class="spinner" aria-hidden="true"></span>
+            <div>
+              <h2 id="progress-stage-label" class="progress-title">Запуск анализа…</h2>
+              <p id="progress-sub-message" class="progress-sub">Подключение к потоку проверки</p>
+            </div>
+          </div>
+          <div class="progress-stats tabular">
+            <span id="progress-pct" class="progress-pct">0%</span>
+            <span class="dot-sep" aria-hidden="true">·</span>
+            <span id="progress-timer" class="progress-timer">0.0 с</span>
+          </div>
+        </div>
+
+        <div
+          id="progress-bar-track"
+          class="progress-track"
+          role="progressbar"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          aria-valuenow="0"
+          aria-label="Ход комплаенс-проверки"
+        >
+          <div id="progress-bar-fill" class="progress-fill" style="width: 0%;"></div>
+        </div>
+
+        <ol id="stage-stepper" class="stage-stepper">
+          <li class="stage-pill" data-stage="parser">
+            <span class="stage-idx">1</span>
+            <span class="stage-name">Парсинг</span>
+          </li>
+          <li class="stage-pill" data-stage="classifier">
+            <span class="stage-idx">2</span>
+            <span class="stage-name">Классификация</span>
+          </li>
+          <li class="stage-pill" data-stage="checkers">
+            <span class="stage-idx">3</span>
+            <span class="stage-name">Чекеры (<span id="checkers-counter" class="tabular">0/6</span>)</span>
+          </li>
+          <li class="stage-pill" data-stage="precedents">
+            <span class="stage-idx">4</span>
+            <span class="stage-name">Прецеденты</span>
+          </li>
+          <li class="stage-pill" data-stage="editor">
+            <span class="stage-idx">5</span>
+            <span class="stage-name">Переписка</span>
+          </li>
+          <li class="stage-pill" data-stage="verify_and_score">
+            <span class="stage-idx">6</span>
+            <span class="stage-name">Проверка и оценка</span>
+          </li>
+        </ol>
+      </section>
+
+      <!-- Empty State -->
+      <section id="empty-state" class="empty-state" aria-label="Начало работы">
+        <div class="empty-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            <line x1="11" y1="8" x2="11" y2="14"></line>
+            <line x1="8" y1="11" x2="14" y2="11"></line>
+          </svg>
+        </div>
+        <h2>Готово к проверке креатива</h2>
+        <p>
+          Выберите один из демо-пресетов выше или вставьте собственный текст,
+          баннер, ссылку или PDF. Вы получите интерактивную подсветку нарушений,
+          прецеденты ФАС и до 3 compliant-вариантов переписки с оценкой качества.
+        </p>
+      </section>
+
+      <!-- Results View -->
+      <section id="results-view" class="results-view" hidden aria-label="Результаты комплаенс-проверки">
+        <!-- Verdict Banner -->
+        <div id="verdict-banner" class="verdict-banner" role="status">
+          <div class="verdict-main">
+            <div id="verdict-icon" class="verdict-icon" aria-hidden="true"></div>
+            <div>
+              <h2 id="verdict-title" class="verdict-title">—</h2>
+              <p id="verdict-desc" class="verdict-desc">—</p>
+            </div>
+          </div>
+          <div id="verdict-meta" class="verdict-meta"></div>
+        </div>
+
+        <!-- 4 Responsive KPI Cards -->
+        <div class="kpi-grid">
+          <article class="kpi-card">
+            <span class="kpi-label">Категория препарата</span>
+            <strong id="kpi-drug-class" class="kpi-value">—</strong>
+            <span id="kpi-source-kind" class="kpi-sub">—</span>
+          </article>
+          <article class="kpi-card">
+            <span class="kpi-label">Всего нарушений</span>
+            <strong id="kpi-total-violations" class="kpi-value tabular">0</strong>
+            <span id="kpi-sev-breakdown" class="kpi-sub tabular">—</span>
+          </article>
+          <article class="kpi-card" id="kpi-critical-card">
+            <span class="kpi-label">Критичных</span>
+            <strong id="kpi-critical-count" class="kpi-value tabular">0</strong>
+            <span class="kpi-sub">блокируют запуск</span>
+          </article>
+          <article class="kpi-card" id="kpi-status-card">
+            <span class="kpi-label">Статус ФЗ-38</span>
+            <strong id="kpi-fz38-status" class="kpi-value">—</strong>
+            <span id="kpi-fz38-sub" class="kpi-sub">ст. 24</span>
+          </article>
+        </div>
+
+        <!-- Partial Results Alert -->
+        <div id="partial-alert" class="alert alert-warning" role="alert" hidden>
+          <div class="alert-content">
+            <strong>Частичный результат проверки</strong>
+            <p id="partial-alert-text"></p>
+          </div>
+        </div>
+
+        <!-- Annotated Source Text Panel -->
+        <section id="annotated-panel" class="card annotated-card" aria-labelledby="annotated-heading">
+          <div class="annotated-head">
+            <button
+              type="button"
+              id="annotated-toggle"
+              class="panel-toggle"
+              aria-expanded="true"
+              aria-controls="annotated-body"
+            >
+              <svg class="chevron" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+              <span id="annotated-heading">Исходный текст с подсветкой нарушений</span>
+            </button>
+            <div class="annotated-tools">
+              <div class="hl-legend" aria-label="Обозначение цветов подсветки">
+                <span class="legend-item"><span class="legend-swatch swatch-critical"></span>Критично</span>
+                <span class="legend-item"><span class="legend-swatch swatch-warning"></span>Предупреждение</span>
+                <span class="legend-item"><span class="legend-swatch swatch-recommendation"></span>Рекомендация</span>
+              </div>
+              <button type="button" id="annotated-pin-btn" class="ghost-btn ghost-btn--sm" aria-pressed="false" title="Закрепить панель при прокрутке">
+                Закрепить
+              </button>
+            </div>
+          </div>
+          <div id="annotated-body" class="annotated-body">
+            <div id="annotated-meta-note" class="alert alert-warning alert--compact" hidden></div>
+            <div id="annotated-text" class="annotated-text"></div>
+            <p class="annotated-hint">Нажмите на подсвеченный фрагмент, чтобы перейти к соответствующему нарушению в таблице ниже.</p>
+          </div>
+        </section>
+
+        <!-- Persona Switcher Bar (static in HTML for instant render & smoke checks) -->
+        <div class="persona-bar">
+          <div class="persona-bar-copy">
+            <span class="persona-bar-label">Режим просмотра отчёта</span>
+            <span class="persona-bar-hint">Мгновенное переключение без повторного запроса</span>
+          </div>
+          <div class="persona-switcher" role="tablist" aria-label="Роль пользователя">
+            <button
+              type="button"
+              id="persona-legal-btn"
+              class="persona-tab is-active"
+              role="tab"
+              data-persona="legal"
+              aria-selected="true"
+              aria-controls="persona-legal-panel"
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 3v18"></path>
+                <path d="M5 7h14"></path>
+                <path d="M7 7l-3 7h6l-3-7z"></path>
+                <path d="M17 7l-3 7h6l-3-7z"></path>
+                <path d="M8 21h8"></path>
+              </svg>
+              <span>Юрист</span>
+            </button>
+            <button
+              type="button"
+              id="persona-marketer-btn"
+              class="persona-tab"
+              role="tab"
+              data-persona="marketer"
+              aria-selected="false"
+              aria-controls="persona-marketer-panel"
+              tabindex="-1"
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 20h9"></path>
+                <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"></path>
+              </svg>
+              <span>Бренд-менеджер</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Persona Panels -->
+        <div id="persona-legal-panel" class="persona-panel" role="tabpanel" aria-labelledby="persona-legal-btn"></div>
+        <div id="persona-marketer-panel" class="persona-panel" role="tabpanel" aria-labelledby="persona-marketer-btn" hidden></div>
+
+        <!-- Feedback History (shown if iterations > 0) -->
+        <section id="feedback-history-card" class="card feedback-history-card" hidden>
+          <details id="feedback-history-details">
+            <summary class="ref-summary">
+              <span id="feedback-history-title">История комментариев</span>
+              <svg class="chevron" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+            </summary>
+            <ol id="feedback-history-list" class="feedback-list"></ol>
+          </details>
+        </section>
+
+        <!-- Action Bar -->
+        <section class="card action-bar" aria-label="Действия с отчётом">
+          <div class="action-buttons">
+            <button type="button" id="copy-report-btn" class="secondary-btn">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+              </svg>
+              <span>Копировать отчёт</span>
+            </button>
+
+            <div class="dropdown">
+              <button
+                type="button"
+                id="export-menu-btn"
+                class="secondary-btn"
+                aria-haspopup="menu"
+                aria-expanded="false"
+                aria-controls="export-menu"
+              >
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="7 10 12 15 17 10"></polyline>
+                  <line x1="12" y1="15" x2="12" y2="3"></line>
+                </svg>
+                <span>Экспорт</span>
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="6 9 12 15 18 9"></polyline>
+                </svg>
+              </button>
+              <div id="export-menu" class="dropdown-menu" role="menu" hidden>
+                <button type="button" class="dropdown-item" role="menuitem" data-export-format="md">Markdown (.md)</button>
+                <button type="button" class="dropdown-item" role="menuitem" data-export-format="html">HTML-отчёт (.html)</button>
+                <button type="button" class="dropdown-item" role="menuitem" data-export-format="json">JSON (.json)</button>
+                <button type="button" class="dropdown-item" role="menuitem" data-export-format="txt">Текст (.txt)</button>
+              </div>
+            </div>
+
+            <button type="button" id="approve-btn" class="secondary-btn secondary-btn--accent">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
+                <polyline points="22 4 12 14.01 9 11.01"></polyline>
+              </svg>
+              <span id="approve-btn-label">Сохранить в базу знаний</span>
+            </button>
+
+            <button type="button" id="refine-toggle-btn" class="primary-btn" aria-expanded="false" aria-controls="refine-drawer">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="23 4 23 10 17 10"></polyline>
+                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+              </svg>
+              <span>Доработать с комментарием</span>
+            </button>
+          </div>
+
+          <div id="approved-notice" class="approved-notice" hidden></div>
+
+          <!-- Global Refine Drawer -->
+          <div id="refine-drawer" class="refine-drawer" hidden>
+            <div class="refine-head">
+              <strong id="refine-heading">Комментарий для следующей итерации</strong>
+              <span id="refine-iter-badge" class="chip-badge">Итерация №2</span>
+            </div>
+            <p class="muted">
+              Уточните контекст для чекеров и редактора — например, что дисклеймер
+              находится в футере или какой tone-of-voice сохранить.
+            </p>
+            <label for="refine-textarea" class="sr-only">Комментарий для доработки</label>
+            <textarea
+              id="refine-textarea"
+              class="text-input text-input--sm"
+              rows="3"
+              placeholder="Например: «Дисклеймер есть в футере лендинга — не флагируйте его как отсутствующий»."
+            ></textarea>
+            <div class="refine-actions">
+              <button type="button" id="refine-cancel-btn" class="ghost-btn">Отмена</button>
+              <button type="button" id="refine-submit-btn" class="primary-btn" disabled>Отправить и перезапустить</button>
+            </div>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <!-- Optional Bearer Token Modal -->
+  <dialog id="token-dialog" class="modal-dialog" aria-labelledby="token-dialog-title">
+    <form id="token-form" method="dialog" class="modal-content">
+      <div class="modal-head">
+        <h2 id="token-dialog-title">Токен доступа API</h2>
+        <button type="button" id="token-close-btn" class="icon-btn icon-btn--sm" aria-label="Закрыть">×</button>
+      </div>
+      <p class="muted">
+        Если сервер запущен с переменной <code>PHARMA_AD_API_TOKEN</code>, введите Bearer-токен.
+        Он хранится только в текущей вкладке (<code>sessionStorage</code>).
+      </p>
+      <label for="token-input" class="field-label">Bearer-токен</label>
+      <input id="token-input" type="password" class="single-input" autocomplete="off" placeholder="Введите токен…">
+      <div class="modal-actions">
+        <button type="button" id="token-clear-btn" class="ghost-btn">Сбросить</button>
+        <button type="submit" class="primary-btn">Сохранить</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container" role="region" aria-label="Уведомления" aria-live="polite"></div>
+
+  <script src="/assets/app.js" type="module"></script>
+</body>
+</html>

@@ -18,8 +18,9 @@ Index sources (built once at first call, cached via `functools.cache`):
   short_quote: "Препарат назван безопасным без указания противопоказаний"
   ---
   ```
-- `case_law/approved_reports/*.json` — produced by the Streamlit "Утвердить
-  ответ" button. We walk `violations[].rule_id` and emit one CaseRef per file.
+- `case_law/approved_reports/*.json` — produced by the Web UI "Сохранить в базу
+  знаний" button (via `storage.save_approved_report`). We walk
+  `violations[].rule_id` and emit one CaseRef per file.
 
 The matcher is best-effort: a malformed YAML block or missing required field
 logs a warning and skips that file rather than crashing the pipeline.
@@ -29,31 +30,37 @@ from __future__ import annotations
 import functools
 import json
 import logging
-import os
+import re
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import storage
 from .schemas import CaseRef, RuleId, Severity, Violation
 
 logger = logging.getLogger(__name__)
 
 
-# ─── Locating the case_law/ tree ─────────────────────────────────────────────
-# Mirrors the resolution order in app.py: env override → repo checkout → cwd.
-def _resolve_case_law_root() -> Path | None:
-    env = os.environ.get("PHARMA_AD_CASE_LAW_DIR", "").strip()
-    if env:
-        return Path(env)
-    # src/pharma_ad_compliance/case_law_matcher.py → repo/case_law/
-    repo_root = Path(__file__).resolve().parents[2]
-    candidate = repo_root / "case_law"
-    if candidate.exists():
-        return candidate
-    cwd_candidate = Path.cwd() / "case_law"
-    if cwd_candidate.exists():
-        return cwd_candidate
-    return None
+# ─── Lexical tokenization (Russian / Latin prefix stems) ─────────────────────
+_TOKEN_RE = re.compile(r"[а-яa-z]{4,}")
+
+
+def _tokenize(text: str) -> frozenset[str]:
+    """Lowercase words ≥4 chars (ё→е), truncated to 5-char prefix stems.
+
+    Allows morphological Russian forms like «безопасен» / «безопасность» or
+    «побочных» / «побочные» to match without external NLP dependencies.
+    """
+    normalized = text.lower().replace("ё", "е")
+    return frozenset(match.group(0)[:5] for match in _TOKEN_RE.finditer(normalized))
+
+
+@dataclass(frozen=True, slots=True)
+class _IndexEntry:
+    ref: CaseRef
+    original_text: str | None
+    tokens: frozenset[str]
 
 
 # ─── Frontmatter parser (no external dependency) ─────────────────────────────
@@ -64,8 +71,8 @@ def _resolve_case_law_root() -> Path | None:
 _FRONTMATTER_FENCE = "---"
 
 
-def _parse_frontmatter(text: str) -> dict[str, Any] | None:
-    """Return parsed frontmatter dict, or None if no frontmatter block found.
+def _split_frontmatter(text: str) -> tuple[dict[str, Any] | None, str]:
+    """Return `(frontmatter_dict, body_markdown)`, or `(None, text)` if absent.
 
     Raises ValueError if the block is malformed (opens but never closes, or has
     a line that isn't `key: value`).
@@ -76,7 +83,7 @@ def _parse_frontmatter(text: str) -> dict[str, Any] | None:
     while i < len(lines) and not lines[i].strip():
         i += 1
     if i >= len(lines) or lines[i].strip() != _FRONTMATTER_FENCE:
-        return None
+        return None, text
     # Find closing fence.
     start = i + 1
     end = None
@@ -96,7 +103,13 @@ def _parse_frontmatter(text: str) -> dict[str, Any] | None:
             raise ValueError(f"frontmatter line missing ':' — {line!r}")
         key, _, value = line.partition(":")
         out[key.strip()] = _coerce_scalar(value.strip())
-    return out
+    return out, "\n".join(lines[end + 1 :])
+
+
+def _parse_frontmatter(text: str) -> dict[str, Any] | None:
+    """Return parsed frontmatter dict, or None if no frontmatter block found."""
+    meta, _ = _split_frontmatter(text)
+    return meta
 
 
 def _coerce_scalar(value: str) -> Any:
@@ -128,15 +141,15 @@ def _strip_quotes(value: str) -> str:
 
 
 # ─── FAS markdown ingestion ──────────────────────────────────────────────────
-def _load_fas_file(path: Path) -> list[tuple[RuleId, CaseRef]]:
-    """Parse one FAS markdown file → (rule_id, CaseRef) pairs.
+def _load_fas_file(path: Path) -> list[tuple[RuleId, CaseRef, frozenset[str]]]:
+    """Parse one FAS markdown file → (rule_id, CaseRef, tokens) triples.
 
     Returns [] if the file has no rule_ids (out-of-scope decisions). Raises
     ValueError on malformed frontmatter — the caller logs+skips so a single bad
     file doesn't take down the whole index.
     """
     text = path.read_text(encoding="utf-8")
-    meta = _parse_frontmatter(text)
+    meta, body = _split_frontmatter(text)
     if meta is None:
         raise ValueError("missing YAML frontmatter")
 
@@ -149,11 +162,13 @@ def _load_fas_file(path: Path) -> list[tuple[RuleId, CaseRef]]:
     fine_rub = int(fine_rub_raw) if isinstance(fine_rub_raw, int) else None
     url = meta.get("url")
     short_quote = meta.get("short_quote")
+    short_quote_str = str(short_quote) if short_quote else None
     rule_ids_raw = meta.get("rule_ids") or []
     if not isinstance(rule_ids_raw, list):
         raise ValueError(f"`rule_ids` must be a list, got {type(rule_ids_raw).__name__}")
 
-    pairs: list[tuple[RuleId, CaseRef]] = []
+    tokens = _tokenize(f"{short_quote_str or ''} {body}")
+    pairs: list[tuple[RuleId, CaseRef, frozenset[str]]] = []
     for rid_str in rule_ids_raw:
         try:
             rid = RuleId(rid_str)
@@ -170,15 +185,17 @@ def _load_fas_file(path: Path) -> list[tuple[RuleId, CaseRef]]:
             fine_rub=fine_rub,
             source="fas",
             url=str(url) if url else None,
-            short_quote=str(short_quote) if short_quote else None,
+            short_quote=short_quote_str,
         )
-        pairs.append((rid, ref))
+        pairs.append((rid, ref, tokens))
     return pairs
 
 
 # ─── Approved-report JSON ingestion ──────────────────────────────────────────
-def _load_approved_file(path: Path) -> list[tuple[RuleId, CaseRef, str | None]]:
-    """Parse one approved-report JSON → (rule_id, CaseRef, original_text) triples.
+def _load_approved_file(
+    path: Path,
+) -> list[tuple[RuleId, CaseRef, str | None, frozenset[str]]]:
+    """Parse one approved-report JSON → (rule_id, CaseRef, original_text, tokens).
 
     The third element (`original_text`) is the creative the report was about
     — used by `find_precedents` for self-reference exclusion. Returns [] if
@@ -207,8 +224,9 @@ def _load_approved_file(path: Path) -> list[tuple[RuleId, CaseRef, str | None]]:
                 break
 
     url = payload.get("url")
+    tokens = _tokenize(f"{short_quote or ''} {original_text or ''}")
 
-    triples: list[tuple[RuleId, CaseRef, str | None]] = []
+    triples: list[tuple[RuleId, CaseRef, str | None, frozenset[str]]] = []
     seen_rules: set[RuleId] = set()
     for finding in findings:
         if not isinstance(finding, dict):
@@ -239,7 +257,7 @@ def _load_approved_file(path: Path) -> list[tuple[RuleId, CaseRef, str | None]]:
             url=str(url) if url else None,
             short_quote=short_quote,
         )
-        triples.append((rid, ref, original_text))
+        triples.append((rid, ref, original_text, tokens))
     return triples
 
 
@@ -266,52 +284,64 @@ def _extract_party(payload: dict[str, Any]) -> str:
         sid = source.get("id") or source.get("name")
         if isinstance(sid, str) and sid.strip():
             return sid.strip()
-    # Reports produced by the Streamlit UI today don't carry brand metadata —
+    # Reports produced by the Web UI today don't carry brand metadata —
     # fall back to a neutral label.
     return "Внутренний отчёт"
 
 
 # ─── Index build (cached) ────────────────────────────────────────────────────
-# Keyed on a frozenset of (RuleId, CaseRef, original_text) so a re-build picks
-# up new approved reports if the cache is invalidated (clear_cache()).
+# Cleared by `clear_cache()` (called automatically by `storage.save_approved_report`).
 @functools.cache
 def _build_index(
     root: Path | None = None,
-) -> dict[RuleId, list[tuple[CaseRef, str | None]]]:
-    """Build {RuleId: [(CaseRef, original_text_if_approved), ...]}.
+) -> dict[RuleId, list[_IndexEntry]]:
+    """Build {RuleId: [_IndexEntry(ref, original_text, tokens), ...]}.
 
     `original_text` is non-None only for `source="approved"` entries; used by
     `find_precedents` to drop self-references when the user re-checks an ad
     they previously approved.
     """
-    case_root = root or _resolve_case_law_root()
-    if case_root is None or not case_root.exists():
+    case_root = root if root is not None else storage.resolve_case_law_root()
+    has_case_root = case_root is not None and case_root.exists()
+    approved_dir = (
+        root / "approved_reports"
+        if root is not None
+        else storage.resolve_approved_dir()
+    )
+    has_approved_dir = approved_dir.exists()
+
+    if not has_case_root and not has_approved_dir:
         logger.info("case_law root not found — precedent index will be empty")
         return {}
 
-    index: dict[RuleId, list[tuple[CaseRef, str | None]]] = {}
+    index: dict[RuleId, list[_IndexEntry]] = {}
 
-    fas_dir = case_root / "fas_decisions"
-    if fas_dir.exists():
-        for md in sorted(fas_dir.glob("*.md")):
-            try:
-                pairs = _load_fas_file(md)
-            except Exception as exc:  # noqa: BLE001 — degrade gracefully
-                logger.warning("case_law %s: skipped (%s)", md.name, exc)
-                continue
-            for rid, ref in pairs:
-                index.setdefault(rid, []).append((ref, None))
+    if has_case_root:
+        assert case_root is not None
+        fas_dir = case_root / "fas_decisions"
+        if fas_dir.exists():
+            for md in sorted(fas_dir.glob("*.md")):
+                try:
+                    entries = _load_fas_file(md)
+                except Exception as exc:  # noqa: BLE001 — degrade gracefully
+                    logger.warning("case_law %s: skipped (%s)", md.name, exc)
+                    continue
+                for rid, ref, tokens in entries:
+                    index.setdefault(rid, []).append(
+                        _IndexEntry(ref=ref, original_text=None, tokens=tokens)
+                    )
 
-    approved_dir = case_root / "approved_reports"
-    if approved_dir.exists():
+    if has_approved_dir:
         for jf in sorted(approved_dir.glob("approved-*.json")):
             try:
                 triples = _load_approved_file(jf)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("approved_report %s: skipped (%s)", jf.name, exc)
                 continue
-            for rid, ref, text in triples:
-                index.setdefault(rid, []).append((ref, text))
+            for rid, ref, text, tokens in triples:
+                index.setdefault(rid, []).append(
+                    _IndexEntry(ref=ref, original_text=text, tokens=tokens)
+                )
 
     return index
 
@@ -329,7 +359,12 @@ def find_precedents(
     creative_text: str | None = None,
     root: Path | None = None,
 ) -> list[CaseRef]:
-    """Return precedents matching this violation's rule_id, sorted date-desc.
+    """Return precedents matching this violation's rule_id, ranked by relevance then date.
+
+    Ranks candidates by `(overlap_score, ref.date)` descending, where
+    `overlap_score` is the token overlap between
+    `(creative_text + " " + (violation.quote or ""))` and each candidate's
+    normalized Russian token set.
 
     `creative_text`, when provided, excludes self-references — any approved
     report whose original `input` equals `creative_text` is filtered out so the
@@ -342,20 +377,22 @@ def find_precedents(
     if not entries:
         return []
     normalized_creative = (creative_text or "").strip()
+    query_tokens = _tokenize(f"{creative_text or ''} {violation.quote or ''}")
 
-    filtered: list[CaseRef] = []
-    for ref, original_text in entries:
+    scored: list[tuple[int, CaseRef]] = []
+    for entry in entries:
         if (
             normalized_creative
-            and ref.source == "approved"
-            and original_text is not None
-            and original_text.strip() == normalized_creative
+            and entry.ref.source == "approved"
+            and entry.original_text is not None
+            and entry.original_text.strip() == normalized_creative
         ):
             continue
-        filtered.append(ref)
+        overlap_score = len(query_tokens & entry.tokens) if query_tokens else 0
+        scored.append((overlap_score, entry.ref))
 
-    filtered.sort(key=lambda r: r.date, reverse=True)
-    return filtered[:limit]
+    scored.sort(key=lambda item: (item[0], item[1].date), reverse=True)
+    return [ref for _, ref in scored[:limit]]
 
 
 def enrich_with_precedents(
