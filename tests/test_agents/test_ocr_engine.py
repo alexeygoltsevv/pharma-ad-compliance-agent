@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import io
+import logging
+import sys
+import threading
+import time
+import types
 from pathlib import Path
 
 import pytest
@@ -185,8 +191,148 @@ async def test_extract_image_ocr_rejects_invalid_and_oversized_images(monkeypatc
         await ocr_engine.extract_image_ocr(data=b"not-an-image", media_type="image/png")
 
     monkeypatch.setattr(ocr_engine, "_MAX_IMAGE_PIXELS", 100)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="превышает лимит"):
         await ocr_engine.extract_image_ocr(data=_make_png_bytes(20, 20), media_type="image/png")
+
+
+def test_local_ocr_passes_cyrillic_env_kwargs_and_warns_when_unset(monkeypatch, caplog):
+    created_kwargs: list[dict[str, object]] = []
+    telemetry_disabled = {"called": 0}
+
+    fake_rapid_mod = types.ModuleType("rapidocr_onnxruntime")
+
+    class FakeRapidOCR:
+        def __init__(self, **kwargs):
+            created_kwargs.append(kwargs)
+
+    fake_rapid_mod.RapidOCR = FakeRapidOCR  # type: ignore[attr-defined]
+
+    fake_ort_mod = types.ModuleType("onnxruntime")
+
+    def fake_disable_telemetry():
+        telemetry_disabled["called"] += 1
+
+    fake_ort_mod.disable_telemetry_events = fake_disable_telemetry  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", fake_rapid_mod)
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort_mod)
+    monkeypatch.setattr(ocr_engine, "_LOCAL_OCR_ENGINES", {})
+    monkeypatch.setattr(ocr_engine, "_LOCAL_OCR_DEFAULT_WARNED", False)
+
+    for var in (
+        "PHARMA_AD_OCR_CONFIG_PATH",
+        "PHARMA_AD_OCR_DET_MODEL_PATH",
+        "PHARMA_AD_OCR_REC_MODEL_PATH",
+        "PHARMA_AD_OCR_REC_KEYS_PATH",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    with caplog.at_level(logging.WARNING, logger=ocr_engine.logger.name):
+        eng_default = ocr_engine._get_local_ocr_engine()
+
+    assert eng_default is ocr_engine._get_local_ocr_engine()
+    assert created_kwargs[0] == {}
+    assert telemetry_disabled["called"] == 1
+    assert any("Cyrillic" in rec.message for rec in caplog.records)
+
+    monkeypatch.setenv("PHARMA_AD_OCR_CONFIG_PATH", "/models/ru.yaml")
+    monkeypatch.setenv("PHARMA_AD_OCR_DET_MODEL_PATH", "/models/det.onnx")
+    monkeypatch.setenv("PHARMA_AD_OCR_REC_MODEL_PATH", "/models/rec_cyrillic.onnx")
+    monkeypatch.setenv("PHARMA_AD_OCR_REC_KEYS_PATH", "/models/cyrillic_dict.txt")
+
+    eng_custom = ocr_engine._get_local_ocr_engine()
+    assert eng_custom is not eng_default
+    assert created_kwargs[1] == {
+        "config_path": "/models/ru.yaml",
+        "det_model_path": "/models/det.onnx",
+        "rec_model_path": "/models/rec_cyrillic.onnx",
+        "rec_keys_path": "/models/cyrillic_dict.txt",
+    }
+    assert telemetry_disabled["called"] == 2
+
+
+async def test_local_ocr_serializes_concurrent_calls(monkeypatch):
+    state_lock = threading.Lock()
+    state = {"active": 0, "max_active": 0}
+
+    def fake_engine(_data: bytes):
+        with state_lock:
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+        try:
+            time.sleep(0.02)
+            return ([], [0.02])
+        finally:
+            with state_lock:
+                state["active"] -= 1
+
+    monkeypatch.setattr(ocr_engine, "_get_local_ocr_engine", lambda: fake_engine)
+
+    png_bytes = _make_png_bytes(40, 20)
+    await asyncio.gather(
+        *(
+            asyncio.to_thread(ocr_engine._run_local_ocr, png_bytes, width=40, height=20)
+            for _ in range(4)
+        )
+    )
+    assert state["max_active"] == 1
+
+
+async def test_rgba_png_flattened_to_white_rgb(monkeypatch):
+    monkeypatch.setenv("PHARMA_AD_VISION_BACKEND", "local_ocr")
+    monkeypatch.delenv("PHARMA_AD_VISION_MODEL", raising=False)
+
+    img = Image.new("RGBA", (40, 20), color=(0, 0, 0, 0))
+    for x in range(20, 40):
+        for y in range(20):
+            img.putpixel((x, y), (10, 20, 30, 255))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    rgba_bytes = buf.getvalue()
+
+    seen: dict[str, bytes] = {}
+
+    def fake_engine(data: bytes):
+        seen["data"] = data
+        return ([], None)
+
+    monkeypatch.setattr(ocr_engine, "_get_local_ocr_engine", lambda: fake_engine)
+
+    result = await ocr_engine.extract_image_ocr(data=rgba_bytes, media_type="image/png")
+    assert result.image_width == 40
+    assert result.image_height == 20
+    with Image.open(io.BytesIO(seen["data"])) as flattened:
+        assert flattened.mode == "RGB"
+        assert flattened.getpixel((5, 5)) == (255, 255, 255)
+        assert flattened.getpixel((30, 10)) == (10, 20, 30)
+
+
+async def test_truncated_png_raises_value_error_and_parser_input_error(tmp_path: Path):
+    full_png = _make_png_bytes(120, 80)
+    # Keep PNG header/IHDR intact while truncating compressed pixel data.
+    truncated = full_png[: len(full_png) // 2]
+
+    with pytest.raises(ValueError):
+        await ocr_engine.extract_image_ocr(data=truncated, media_type="image/png")
+
+    bad_path = tmp_path / "truncated.png"
+    bad_path.write_bytes(truncated)
+    with pytest.raises(ParserInputError):
+        await parse(ImageCreative(image_path=bad_path))
+
+
+def test_normalize_boxes_skips_non_finite_and_none_items():
+    raw = [
+        [[[0, 0], [10, 0], [10, 10], [0, 10]], None, 0.9],
+        [[[float("nan"), 0], [10, 0], [10, 10], [0, 10]], "nan-x", 0.9],
+        [[[0, 0], [float("inf"), 0], [10, 10], [0, 10]], "inf-x", 0.9],
+        [[[0, 0], [10, 0], [10, 10], [0, 10]], "nan-conf", float("nan")],
+        [[[0, 0], [10, 0], [10, 10], [0, 10]], "inf-conf", float("inf")],
+        [[[5, 5], [50, 5], [50, 20], [5, 20]], "ОК", 0.92],
+    ]
+    assert ocr_engine._normalize_boxes(raw, width=100, height=50) == (
+        OcrBox(text="ОК", x1=5, y1=5, x2=50, y2=20, confidence=0.92),
+    )
 
 
 async def test_parser_image_creative_attaches_ocr_boxes_and_size(tmp_path: Path, monkeypatch):

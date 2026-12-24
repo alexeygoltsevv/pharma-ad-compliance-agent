@@ -53,20 +53,60 @@ class _VlmOcrResponse(BaseModel):
     text: str = Field(default="")
 
 
-_LOCAL_OCR_LOCK = threading.Lock()
-_LOCAL_OCR_ENGINE: Any | None = None
+_LOCAL_OCR_INIT_LOCK = threading.Lock()
+_LOCAL_OCR_INFER_LOCK = threading.Lock()
+_LOCAL_OCR_ENGINES: dict[tuple[str | None, str | None, str | None, str | None], Any] = {}
+_LOCAL_OCR_DEFAULT_WARNED = False
+
+
+def _resolve_local_ocr_options() -> tuple[str | None, str | None, str | None, str | None]:
+    """Read optional RapidOCR config/model overrides for Cyrillic PP-OCR weights."""
+    return (
+        os.environ.get("PHARMA_AD_OCR_CONFIG_PATH", "").strip() or None,
+        os.environ.get("PHARMA_AD_OCR_DET_MODEL_PATH", "").strip() or None,
+        os.environ.get("PHARMA_AD_OCR_REC_MODEL_PATH", "").strip() or None,
+        os.environ.get("PHARMA_AD_OCR_REC_KEYS_PATH", "").strip() or None,
+    )
 
 
 def _get_local_ocr_engine() -> Any:
-    """Lazily initialize and cache RapidOCR so ONNX weights load only when needed."""
-    global _LOCAL_OCR_ENGINE
-    if _LOCAL_OCR_ENGINE is None:
-        with _LOCAL_OCR_LOCK:
-            if _LOCAL_OCR_ENGINE is None:
+    """Lazily initialize and cache RapidOCR keyed by resolved model config env vars."""
+    global _LOCAL_OCR_DEFAULT_WARNED
+    options = _resolve_local_ocr_options()
+    engine = _LOCAL_OCR_ENGINES.get(options)
+    if engine is None:
+        with _LOCAL_OCR_INIT_LOCK:
+            engine = _LOCAL_OCR_ENGINES.get(options)
+            if engine is None:
+                config_path, det_model_path, rec_model_path, rec_keys_path = options
+                if not config_path and not rec_model_path and not _LOCAL_OCR_DEFAULT_WARNED:
+                    logger.warning(
+                        "RapidOCR is using bundled default recognition weights without Cyrillic "
+                        "support; set PHARMA_AD_OCR_REC_MODEL_PATH (and "
+                        "PHARMA_AD_OCR_REC_KEYS_PATH) or PHARMA_AD_OCR_CONFIG_PATH for RF "
+                        "production."
+                    )
+                    _LOCAL_OCR_DEFAULT_WARNED = True
+                try:
+                    import onnxruntime
+
+                    onnxruntime.disable_telemetry_events()
+                except Exception as exc:  # pragma: no cover - defensive air-gap hygiene
+                    logger.debug("Could not disable onnxruntime telemetry: %s", exc)
                 from rapidocr_onnxruntime import RapidOCR
 
-                _LOCAL_OCR_ENGINE = RapidOCR()
-    return _LOCAL_OCR_ENGINE
+                kwargs: dict[str, Any] = {}
+                if config_path is not None:
+                    kwargs["config_path"] = config_path
+                if det_model_path is not None:
+                    kwargs["det_model_path"] = det_model_path
+                if rec_model_path is not None:
+                    kwargs["rec_model_path"] = rec_model_path
+                if rec_keys_path is not None:
+                    kwargs["rec_keys_path"] = rec_keys_path
+                engine = RapidOCR(**kwargs)
+                _LOCAL_OCR_ENGINES[options] = engine
+    return engine
 
 
 def _resolve_backend(vision_model: str | None) -> VisionBackend:
@@ -89,27 +129,43 @@ def _resolve_backend(vision_model: str | None) -> VisionBackend:
     return default
 
 
-def _read_image_size(data: bytes) -> tuple[int, int]:
-    """Validate image header and return ``(width, height)`` without full decoding."""
+def _prepare_image_for_ocr(data: bytes, *, media_type: str) -> tuple[int, int, bytes, str]:
+    """Validate bounds, fully decode, and flatten non-RGB/alpha images onto white RGB."""
     try:
         with Image.open(io.BytesIO(data)) as img:
             width, height = img.size
+            if width <= 0 or height <= 0:
+                raise ValueError(f"Некорректные размеры изображения: {width}x{height}")
+            pixels = width * height
+            if pixels > _MAX_IMAGE_PIXELS:
+                raise ValueError(
+                    f"Размер изображения ({width}x{height} ≈ {pixels / 1e6:.1f} МП) "
+                    f"превышает лимит {_MAX_IMAGE_PIXELS / 1e6:.1f} МП."
+                )
+            img.load()
+            has_alpha = img.mode in ("RGBA", "LA") or (
+                img.mode == "P" and "transparency" in img.info
+            )
+            if has_alpha:
+                rgba = img.convert("RGBA")
+                background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                flattened = Image.alpha_composite(background, rgba).convert("RGB")
+                buf = io.BytesIO()
+                flattened.save(buf, format="PNG")
+                return width, height, buf.getvalue(), "image/png"
+            if img.mode != "RGB":
+                converted = img.convert("RGB")
+                buf = io.BytesIO()
+                converted.save(buf, format="PNG")
+                return width, height, buf.getvalue(), "image/png"
     except Image.DecompressionBombError as exc:
         raise ValueError(
-            f"Изображение превышает допустимый размер пикселей: {exc}"
+            f"Размер изображения превышает лимит пикселей: {exc}"
         ) from exc
     except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
         raise ValueError(f"Не удалось прочитать изображение: {exc}") from exc
 
-    if width <= 0 or height <= 0:
-        raise ValueError(f"Некорректные размеры изображения: {width}x{height}")
-    pixels = width * height
-    if pixels > _MAX_IMAGE_PIXELS:
-        raise ValueError(
-            f"Изображение слишком велико ({width}x{height} ≈ {pixels / 1e6:.1f} МП, "
-            f"лимит {_MAX_IMAGE_PIXELS / 1e6:.1f} МП)."
-        )
-    return width, height
+    return width, height, data, media_type
 
 
 def _sort_reading_order(boxes: list[OcrBox]) -> list[OcrBox]:
@@ -148,24 +204,25 @@ def _normalize_boxes(raw_items: Any, *, width: int, height: int) -> tuple[OcrBox
         if not isinstance(item, list | tuple) or len(item) < 3:
             continue
         polygon, raw_text, raw_score = item[0], item[1], item[2]
+        if raw_text is None:
+            continue
         text = str(raw_text).strip()
         if not text:
             continue
         try:
             xs = [float(pt[0]) for pt in polygon]
             ys = [float(pt[1]) for pt in polygon]
-        except (TypeError, ValueError, IndexError):
-            continue
-        if not xs or not ys:
-            continue
-        x1 = max(0, min(width, math.floor(min(xs))))
-        y1 = max(0, min(height, math.floor(min(ys))))
-        x2 = max(0, min(width, math.ceil(max(xs))))
-        y2 = max(0, min(height, math.ceil(max(ys))))
-        try:
+            if not xs or not ys or not all(math.isfinite(v) for v in (*xs, *ys)):
+                continue
             confidence = float(raw_score)
-        except (TypeError, ValueError):
-            confidence = 0.0
+            if not math.isfinite(confidence):
+                continue
+            x1 = max(0, min(width, math.floor(min(xs))))
+            y1 = max(0, min(height, math.floor(min(ys))))
+            x2 = max(0, min(width, math.ceil(max(xs))))
+            y2 = max(0, min(height, math.ceil(max(ys))))
+        except (TypeError, ValueError, IndexError, OverflowError):
+            continue
         boxes.append(
             OcrBox(
                 text=text,
@@ -180,9 +237,11 @@ def _normalize_boxes(raw_items: Any, *, width: int, height: int) -> tuple[OcrBox
 
 
 def _run_local_ocr(data: bytes, *, width: int, height: int) -> tuple[str, tuple[OcrBox, ...]]:
-    """Execute RapidOCR synchronously (called inside ``asyncio.to_thread``)."""
+    """Execute RapidOCR synchronously with inference lock (called inside ``asyncio.to_thread``)."""
     engine = _get_local_ocr_engine()
-    raw_items, _elapsed = engine(data)
+    # RapidOCR's TextDetector mutates preprocess_op during __call__, so serialize inference.
+    with _LOCAL_OCR_INFER_LOCK:
+        raw_items, _elapsed = engine(data)
     boxes = _normalize_boxes(raw_items, width=width, height=height)
     text = "\n".join(box.text for box in boxes)
     return text, boxes
@@ -214,14 +273,17 @@ async def extract_image_ocr(
     - ``hybrid``: RapidOCR boxes plus Vision LLM text when ``PHARMA_AD_VISION_MODEL`` is
       configured (falls back cleanly to ``local_ocr`` text on VLM errors).
     """
-    width, height = _read_image_size(data)
+    width, height, prepared_data, prepared_media_type = _prepare_image_for_ocr(
+        data,
+        media_type=media_type,
+    )
     config = load_llm_config()
     backend = _resolve_backend(config.vision_model)
 
     if backend == "vlm":
         text = await _run_vlm_ocr(
-            data=data,
-            media_type=media_type,
+            data=prepared_data,
+            media_type=prepared_media_type,
             hint=hint,
             model=config.vision_model or config.fast_model,
         )
@@ -235,7 +297,7 @@ async def extract_image_ocr(
 
     local_text, boxes = await asyncio.to_thread(
         _run_local_ocr,
-        data,
+        prepared_data,
         width=width,
         height=height,
     )
@@ -253,8 +315,8 @@ async def extract_image_ocr(
     if config.vision_model:
         try:
             vlm_text = await _run_vlm_ocr(
-                data=data,
-                media_type=media_type,
+                data=prepared_data,
+                media_type=prepared_media_type,
                 hint=hint,
                 model=config.vision_model,
             )
