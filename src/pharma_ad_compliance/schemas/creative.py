@@ -61,6 +61,19 @@ Creative = Annotated[
 ]
 
 
+class OcrBox(BaseModel):
+    """Single recognized text span with pixel bounding box coordinates."""
+
+    model_config = ConfigDict(frozen=True)
+
+    text: str
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+    confidence: float
+
+
 class ParsedCreative(BaseModel):
     """Normalized creative after parser_agent has extracted plain text from any source."""
 
@@ -70,3 +83,5 @@ class ParsedCreative(BaseModel):
     extracted_text: str
     creative_id: str | None = None
     metadata: dict[str, str] = Field(default_factory=dict)
+    ocr_boxes: tuple[OcrBox, ...] = ()
+    image_size: tuple[int, int] | None = None
