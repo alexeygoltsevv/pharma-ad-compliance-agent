@@ -1,9 +1,10 @@
 """Pure-Python report renderers and export formatters for `ComplianceReport`.
 
 UI-framework-free helpers shared by the FastAPI Web UI and CLI:
-- `_shared` — label tables, severity badges, precedent formatting, table rows
-- `export`  — inline annotation segments, word diffs, and plain-text/Markdown/HTML
-              report formatters
+- `_shared`  — label tables, severity badges, precedent formatting, table rows
+- `export`   — inline annotation segments, word diffs, and plain-text/Markdown/HTML
+               report formatters
+- `passport` — downloadable HTML/PDF «Паспорт пре-чека» for single and batch reports
 """
 from __future__ import annotations
 
@@ -33,12 +34,18 @@ from .export import (
     format_markdown_report,
     format_plain_text_report,
 )
+from .passport import (
+    PassportMeta,
+    render_passport_html,
+    render_passport_pdf,
+)
 
 __all__ = [
     "AnnotatedSegment",
     "DRUG_CLASS_LABELS",
     "DiffToken",
     "FRAME_LABELS",
+    "PassportMeta",
     "RULE_ARTICLE_REFS",
     "RULE_LABELS",
     "SEVERITY_BADGE",
@@ -52,6 +59,8 @@ __all__ = [
     "format_precedents_line",
     "format_severity_badge",
     "format_table_rows",
+    "render_passport_html",
+    "render_passport_pdf",
     "render_violations_table_html",
     "score_badge",
     "severity_emoji",

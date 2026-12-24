@@ -2,11 +2,25 @@
 from __future__ import annotations
 
 import asyncio
+import io
+from pathlib import Path
+from uuid import uuid4
+
+import pytest
+from PIL import Image
 
 from pharma_ad_compliance import pipeline as pipeline_mod
+from pharma_ad_compliance.agents.parser_agent import MAX_BATCH_FILES, ParserInputError
+from pharma_ad_compliance.auth import TenantScope
+from pharma_ad_compliance.rag.retriever import RetrievedContext
 from pharma_ad_compliance.schemas import (
+    CaseRef,
     DrugClass,
+    ImageCreative,
+    OcrBox,
+    OhlpSection,
     ParsedCreative,
+    ProductContext,
     RewriteScore,
     RuleId,
     Severity,
@@ -236,3 +250,286 @@ async def test_run_compliance_tolerates_failing_checker_and_failing_progress_cal
     assert report.diagnostics["failed_checkers"] == ["art24_p1_minors"]
     assert len(report.rewrite_variants) == 3
     assert all(v.compliance_passed for v in report.rewrite_variants)
+
+
+def _tiny_png_bytes(width: int = 200, height: int = 100) -> bytes:
+    buf = io.BytesIO()
+    img = Image.new("RGB", (width, height), (255, 255, 255))
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+async def test_run_compliance_with_product_context_uses_product_drug_class_and_runs_ohlp_checker(
+    monkeypatch,
+):
+    """When product_context sets a known drug_class, skip classifier and run ohlp_matcher."""
+    classify_called = False
+    ohlp_calls: list[dict[str, object]] = []
+
+    async def fake_parse(_creative):
+        return _parsed("Чудо-БАД для детей с 2 лет")
+
+    async def fail_classify(_parsed_arg):
+        nonlocal classify_called
+        classify_called = True
+        raise AssertionError("classifier must be skipped when product_context sets drug_class")
+
+    async def empty_checker(_parsed_arg, _drug_class, **_kwargs):
+        return []
+
+    async def fake_ohlp_check(parsed_arg, drug_class, **kwargs):
+        ohlp_calls.append(
+            {
+                "text": parsed_arg.extracted_text,
+                "drug_class": drug_class,
+                "product_context": kwargs.get("product_context"),
+                "rag_context": kwargs.get("rag_context"),
+            }
+        )
+        return [
+            Violation(
+                rule_id=RuleId.OHLP_MISMATCH,
+                severity=Severity.CRITICAL,
+                quote="для детей с 2 лет",
+                explanation="По ОХЛП препарат разрешён с 12 лет.",
+                suggested_fix="для взрослых и детей старше 12 лет",
+            )
+        ]
+
+    monkeypatch.setattr(pipeline_mod.parser_agent, "parse", fake_parse)
+    monkeypatch.setattr(pipeline_mod.drug_classifier_agent, "classify", fail_classify)
+    monkeypatch.setattr(pipeline_mod, "ALL_CHECKERS", (empty_checker,))
+    monkeypatch.setattr(pipeline_mod.ohlp_matcher, "check", fake_ohlp_check)
+
+    product_ctx = ProductContext(
+        product_id=str(uuid4()),
+        name="ТестПреп",
+        drug_class=DrugClass.BAD,
+        ohlp_version_label="v2.1",
+        ohlp_sections=(
+            OhlpSection(code="4.2", title="Дозировка", content="С 12 лет."),
+        ),
+        stopwords=("чудо-БАД",),
+    )
+
+    report = await pipeline_mod.run_compliance(
+        TextCreative(text="Чудо-БАД для детей с 2 лет"),
+        include_rewrite=False,
+        product_context=product_ctx,
+    )
+
+    assert not classify_called
+    assert report.drug_class == DrugClass.BAD
+    assert len(ohlp_calls) == 1
+    assert ohlp_calls[0]["drug_class"] == DrugClass.BAD
+    assert ohlp_calls[0]["product_context"] == product_ctx
+    assert any(v.rule_id == RuleId.OHLP_MISMATCH for v in report.violations)
+
+
+async def test_run_compliance_injects_rag_context_and_degrades_on_retriever_error(
+    monkeypatch,
+):
+    """Retriever results flow into checkers as rag_context; errors degrade gracefully."""
+    seen_rag: list[str | None] = []
+
+    async def fake_checker(_parsed_arg, _drug_class, **kwargs):
+        seen_rag.append(kwargs.get("rag_context"))
+        return []
+
+    _install_base_stubs(monkeypatch, checkers=(fake_checker,))
+
+    scope = TenantScope(
+        org_id=uuid4(),
+        user_id=uuid4(),
+        role="reviewer",
+        allowed_brand_ids=None,
+    )
+    prod_id = uuid4()
+
+    class GoodRetriever:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        async def retrieve(self, **kwargs):
+            self.calls.append(kwargs)
+            return RetrievedContext(
+                ohlp_sections=[
+                    OhlpSection(code="4.1", title="Показания", content="Симптоматическое лечение."),
+                ],
+                fas_precedents=[
+                    CaseRef(
+                        case_id="fas-kanefron-2020",
+                        date="2020-03-01",
+                        party="Канефрон Н",
+                        fine_rub=200000,
+                        source="fas",
+                        short_quote="Положительное действие гарантировано",
+                    ),
+                ],
+                approved_examples=[
+                    CaseRef(
+                        case_id="approved-brand-1",
+                        date="2025-11-10",
+                        party="ТестБренд",
+                        source="approved",
+                        short_quote="Способствует снижению дискомфорта",
+                    ),
+                ],
+            )
+
+    good_retriever = GoodRetriever()
+    await pipeline_mod.run_compliance(
+        TextCreative(text="Тестовый текст"),
+        include_rewrite=False,
+        product_context=ProductContext(
+            product_id=str(prod_id),
+            name="ТестПреп",
+            drug_class=DrugClass.OTC,
+        ),
+        retriever=good_retriever,  # type: ignore[arg-type]
+        tenant_scope=scope,
+    )
+
+    assert len(good_retriever.calls) == 1
+    assert good_retriever.calls[0]["scope"] == scope
+    assert good_retriever.calls[0]["product_id"] == prod_id
+    assert len(seen_rag) == 1
+    assert seen_rag[0] is not None
+    assert "Симптоматическое лечение" in seen_rag[0]
+    assert "Канефрон Н" in seen_rag[0]
+    assert "Способствует снижению дискомфорта" in seen_rag[0]
+
+    class BrokenRetriever:
+        async def retrieve(self, **_kwargs):
+            raise RuntimeError("embedding service unavailable")
+
+    seen_rag.clear()
+    report = await pipeline_mod.run_compliance(
+        TextCreative(text="Тестовый текст"),
+        include_rewrite=False,
+        retriever=BrokenRetriever(),  # type: ignore[arg-type]
+        tenant_scope=scope,
+    )
+    assert report.is_compliant is True
+    assert seen_rag == [None]
+
+
+async def test_run_compliance_attaches_banner_geometry_and_merges_violations(
+    monkeypatch, tmp_path: Path
+):
+    """Image creatives run banner_geometry with image_bytes and merge geometry findings."""
+    img_path = tmp_path / "banner.png"
+    img_bytes = _tiny_png_bytes(200, 100)
+    img_path.write_bytes(img_bytes)
+
+    async def fake_parse(_creative):
+        return ParsedCreative(
+            source_kind="image",
+            extracted_text="Реклама препарата. Имеются противопоказания.",
+            ocr_boxes=(
+                OcrBox(
+                    text="Имеются противопоказания",
+                    x1=0,
+                    y1=97,
+                    x2=200,
+                    y2=100,
+                    confidence=0.99,
+                ),
+            ),
+            image_size=(200, 100),
+        )
+
+    async def fake_classify(_parsed_arg):
+        return DrugClass.OTC
+
+    async def empty_checker(_parsed_arg, _drug_class, **_kwargs):
+        return []
+
+    seen_image_bytes: list[bytes | None] = []
+    orig_eval = pipeline_mod.banner_geometry.evaluate_banner_geometry
+
+    def spy_eval(parsed_arg, drug_class, image_bytes=None):
+        seen_image_bytes.append(image_bytes)
+        return orig_eval(parsed_arg, drug_class, image_bytes=image_bytes)
+
+    monkeypatch.setattr(pipeline_mod.parser_agent, "parse", fake_parse)
+    monkeypatch.setattr(pipeline_mod.drug_classifier_agent, "classify", fake_classify)
+    monkeypatch.setattr(pipeline_mod, "ALL_CHECKERS", (empty_checker,))
+    monkeypatch.setattr(pipeline_mod.banner_geometry, "evaluate_banner_geometry", spy_eval)
+
+    report = await pipeline_mod.run_compliance(
+        ImageCreative(image_path=img_path),
+        include_rewrite=False,
+    )
+
+    assert seen_image_bytes == [img_bytes]
+    assert report.banner_geometry is not None
+    assert report.banner_geometry.passed is False
+    assert report.banner_geometry.disclaimer_area_pct < 5.0
+    assert any(v.rule_id == RuleId.ART24_DISCLAIMER_AREA for v in report.violations)
+
+
+async def test_run_batch_compliance_validates_limits_preserves_order_and_isolates_errors(
+    monkeypatch,
+):
+    """Batch compliance validates limits upfront, preserves order, cleans tmp files, isolates errors."""
+    run_calls = 0
+
+    async def fail_if_called(*_args, **_kwargs):
+        nonlocal run_calls
+        run_calls += 1
+        raise AssertionError("run_compliance must not be called when limits fail")
+
+    monkeypatch.setattr(pipeline_mod, "run_compliance", fail_if_called)
+
+    with pytest.raises(ParserInputError):
+        await pipeline_mod.run_batch_compliance([])
+
+    oversized_batch = [(f"b{i}.png", b"x") for i in range(MAX_BATCH_FILES + 1)]
+    with pytest.raises(ParserInputError):
+        await pipeline_mod.run_batch_compliance(oversized_batch)
+    assert run_calls == 0
+
+    staged_paths: list[Path] = []
+    png_1 = _tiny_png_bytes(1080, 1080)
+    png_3 = _tiny_png_bytes(300, 600)
+
+    async def fake_run(creative, **_kwargs):
+        staged_paths.append(creative.image_path)
+        assert creative.image_path.exists()
+        raw = creative.image_path.read_bytes()
+        if raw == b"broken-image":
+            raise RuntimeError("OCR failure on banner 2")
+        return pipeline_mod.ComplianceReport(
+            creative_id=creative.creative_id,
+            source_kind="image",
+            drug_class=DrugClass.OTC,
+            extracted_text=f"size={len(raw)}",
+            violations=[],
+        )
+
+    monkeypatch.setattr(pipeline_mod, "run_compliance", fake_run)
+
+    batch = await pipeline_mod.run_batch_compliance(
+        [
+            ("first.png", png_1),
+            ("broken.jpg", b"broken-image"),
+            ("third.png", png_3),
+        ],
+        batch_id="batch-42",
+        include_rewrite=False,
+    )
+
+    assert batch.batch_id == "batch-42"
+    assert [item.filename for item in batch.items] == ["first.png", "broken.jpg", "third.png"]
+    assert batch.items[0].report is not None
+    assert batch.items[0].image_size == (1080, 1080)
+    assert batch.items[0].error is None
+    assert batch.items[1].report is None
+    assert batch.items[1].error == "OCR failure on banner 2"
+    assert batch.items[2].report is not None
+    assert batch.items[2].image_size == (300, 600)
+    assert batch.items[2].error is None
+    assert batch.failed_items == 1
+    assert batch.is_compliant is False
+    assert all(not p.exists() for p in staged_paths)
