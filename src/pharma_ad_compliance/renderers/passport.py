@@ -138,6 +138,15 @@ body {
     background: #fef2f2;
     color: #991b1b;
 }
+.verdict-warn {
+    border-left-color: #d97706;
+    background: #fffbeb;
+    color: #92400e;
+}
+.warn-text {
+    color: #92400e;
+    font-weight: bold;
+}
 .meta-table, .data-table {
     width: 100%;
     border-collapse: collapse;
@@ -452,14 +461,72 @@ def _render_excerpt(text: str) -> str:
     )
 
 
+def _extract_failed_checkers(report: ComplianceReport) -> tuple[str, ...]:
+    raw = report.diagnostics.get("failed_checkers")
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(name) for name in raw if str(name).strip())
+    return ()
+
+
+def _has_contrast_warning(report: ComplianceReport) -> bool:
+    return bool(report.diagnostics.get("banner_contrast_unavailable"))
+
+
+def _incomplete_verdict_reason(
+    failed_checkers: tuple[str, ...],
+    *,
+    contrast_unavailable: bool,
+) -> str:
+    if failed_checkers and contrast_unavailable:
+        return "СБОЙ ЧЕКЕРОВ И КОНТРАСТНОСТИ"
+    if failed_checkers:
+        return "СБОЙ ЧЕКЕРОВ"
+    return "КОНТРАСТНОСТЬ БАННЕРА НЕ ИЗМЕРЕНА"
+
+
+def _render_incomplete_warning(
+    failed_checkers: tuple[str, ...],
+    *,
+    contrast_unavailable: bool = False,
+) -> str:
+    if not failed_checkers and not contrast_unavailable:
+        return ""
+    lines: list[str] = []
+    if failed_checkers:
+        joined = ", ".join(_esc(name) for name in failed_checkers)
+        lines.append(f"<div>Не выполнились проверки: {joined}.</div>")
+    if contrast_unavailable:
+        lines.append(
+            "<div>Не удалось прочитать изображение баннера для измерения контрастности дисклеймера.</div>"
+        )
+    return (
+        '<div class="waiver-box">'
+        '<p class="waiver-title">Внимание: проверка выполнена не полностью</p>'
+        f"{''.join(lines)}"
+        "</div>"
+    )
+
+
 def _render_single_body(report: ComplianceReport) -> str:
     counts = summary_counts(report)
     drug_label = DRUG_CLASS_LABELS.get(report.drug_class.value, report.drug_class.value)
-    verdict_cls = "verdict" if report.is_compliant else "verdict verdict-fail"
-    verdict_text = (
-        "ИТОГ: СООТВЕТСТВУЕТ (КРИТИЧЕСКИХ НАРУШЕНИЙ НЕТ)"
-        if report.is_compliant
-        else "ИТОГ: ТРЕБУЕТ ДОРАБОТКИ (НАЙДЕНЫ КРИТИЧЕСКИЕ НАРУШЕНИЯ)"
+    failed_checkers = _extract_failed_checkers(report)
+    contrast_unavailable = _has_contrast_warning(report)
+    is_incomplete = bool(failed_checkers or contrast_unavailable)
+    if not report.is_compliant:
+        verdict_cls = "verdict verdict-fail"
+        verdict_text = "ИТОГ: ТРЕБУЕТ ДОРАБОТКИ (НАЙДЕНЫ КРИТИЧЕСКИЕ НАРУШЕНИЯ)"
+    elif is_incomplete:
+        verdict_cls = "verdict verdict-warn"
+        reason = _incomplete_verdict_reason(
+            failed_checkers, contrast_unavailable=contrast_unavailable
+        )
+        verdict_text = f"ИТОГ: ПРОВЕРКА НЕПОЛНАЯ ({reason})"
+    else:
+        verdict_cls = "verdict"
+        verdict_text = "ИТОГ: СООТВЕТСТВУЕТ (КРИТИЧЕСКИХ НАРУШЕНИЙ НЕТ)"
+    warning_html = _render_incomplete_warning(
+        failed_checkers, contrast_unavailable=contrast_unavailable
     )
     summary_table = (
         '<table class="meta-table"><tbody>'
@@ -472,6 +539,7 @@ def _render_single_body(report: ComplianceReport) -> str:
     )
     return (
         f'<div class="{verdict_cls}">{_esc(verdict_text)}</div>'
+        f"{warning_html}"
         f"{summary_table}"
         f"{_render_geometry_section(report.banner_geometry)}"
         "<h2>Выявленные нарушения</h2>"
@@ -503,11 +571,15 @@ def _render_batch_row(item: BatchItemReport) -> str:
 
     rep = item.report
     counts = summary_counts(rep)
-    status_html = (
-        '<span class="ok-text">ОК</span>'
-        if rep.is_compliant
-        else '<span class="fail-text">ТРЕБУЕТ ДОРАБОТКИ</span>'
-    )
+    failed_checkers = _extract_failed_checkers(rep)
+    contrast_unavailable = _has_contrast_warning(rep)
+    is_incomplete = bool(failed_checkers or contrast_unavailable)
+    if not rep.is_compliant:
+        status_html = '<span class="fail-text">ТРЕБУЕТ ДОРАБОТКИ</span>'
+    elif is_incomplete:
+        status_html = '<span class="warn-text">НЕПОЛНАЯ</span>'
+    else:
+        status_html = '<span class="ok-text">ОК</span>'
     counts_text = f"{counts['CRITICAL']} / {counts['WARNING']} / {counts['RECOMMENDATION']}"
     if rep.banner_geometry is not None:
         area_text = f"{rep.banner_geometry.disclaimer_area_pct:.1f}%"
@@ -520,19 +592,21 @@ def _render_batch_row(item: BatchItemReport) -> str:
         area_text = "—"
         contrast_text = "—"
 
+    note_parts: list[str] = []
     if rep.violations:
-        top_labels = []
         seen_rules: set[str] = set()
         for v in sort_violations_by_priority(rep):
             if v.rule_id.value in seen_rules:
                 continue
             seen_rules.add(v.rule_id.value)
-            top_labels.append(RULE_LABELS.get(v.rule_id.value, v.rule_id.value))
-            if len(top_labels) >= 2:
+            note_parts.append(RULE_LABELS.get(v.rule_id.value, v.rule_id.value))
+            if len(note_parts) >= 2:
                 break
-        note_text = "; ".join(top_labels)
-    else:
-        note_text = "Без замечаний"
+    if failed_checkers:
+        note_parts.append("Сбой проверок: " + ", ".join(failed_checkers))
+    if contrast_unavailable:
+        note_parts.append("Контраст не измерен")
+    note_text = "; ".join(note_parts) if note_parts else "Без замечаний"
 
     return (
         "<tr>"
@@ -547,18 +621,52 @@ def _render_batch_row(item: BatchItemReport) -> str:
     )
 
 
-def _render_batch_body(batch: BatchComplianceReport) -> str:
-    verdict_cls = "verdict" if batch.is_compliant else "verdict verdict-fail"
-    verdict_text = (
-        "ИТОГ ПАКЕТА: СООТВЕТСТВУЕТ (КРИТИЧЕСКИХ НАРУШЕНИЙ И ОШИБОК НЕТ)"
-        if batch.is_compliant
-        else "ИТОГ ПАКЕТА: ТРЕБУЕТ ДОРАБОТКИ"
+def _render_batch_incomplete_warning(incomplete_items: list[BatchItemReport]) -> str:
+    if not incomplete_items:
+        return ""
+    lines: list[str] = []
+    for item in incomplete_items:
+        if item.report is None:
+            continue
+        failed = _extract_failed_checkers(item.report)
+        parts: list[str] = []
+        if failed:
+            parts.append("сбой: " + ", ".join(_esc(name) for name in failed))
+        if _has_contrast_warning(item.report):
+            parts.append("контраст не измерен")
+        lines.append(f"<div>{_esc(item.filename)} — {'; '.join(parts)}</div>")
+    return (
+        '<div class="waiver-box">'
+        '<p class="waiver-title">Внимание: часть проверок в пакете не выполнена</p>'
+        f"{''.join(lines)}"
+        "</div>"
     )
+
+
+def _render_batch_body(batch: BatchComplianceReport) -> str:
+    incomplete_items = [
+        item
+        for item in batch.items
+        if item.report is not None
+        and (_extract_failed_checkers(item.report) or _has_contrast_warning(item.report))
+    ]
+    if not batch.is_compliant:
+        verdict_cls = "verdict verdict-fail"
+        verdict_text = "ИТОГ ПАКЕТА: ТРЕБУЕТ ДОРАБОТКИ"
+    elif incomplete_items:
+        verdict_cls = "verdict verdict-warn"
+        verdict_text = "ИТОГ ПАКЕТА: ПРОВЕРКА НЕПОЛНАЯ"
+    else:
+        verdict_cls = "verdict"
+        verdict_text = "ИТОГ ПАКЕТА: СООТВЕТСТВУЕТ (КРИТИЧЕСКИХ НАРУШЕНИЙ И ОШИБОК НЕТ)"
+    warning_html = _render_batch_incomplete_warning(incomplete_items)
     summary_rows = [
         ("Файлов в пакете", str(len(batch.items))),
         ("Критических нарушений всего", str(batch.total_critical)),
         ("Ошибок обработки", str(batch.failed_items)),
     ]
+    if incomplete_items:
+        summary_rows.append(("Неполных проверок", str(len(incomplete_items))))
     if batch.batch_id:
         summary_rows.insert(0, ("Идентификатор пакета", _esc(batch.batch_id)))
     summary_table = (
@@ -600,6 +708,7 @@ def _render_batch_body(batch: BatchComplianceReport) -> str:
 
     return (
         f'<div class="{verdict_cls}">{_esc(verdict_text)}</div>'
+        f"{warning_html}"
         f"{summary_table}"
         f"{matrix_html}"
         f"{details_html}"

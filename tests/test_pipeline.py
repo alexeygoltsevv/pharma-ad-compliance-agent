@@ -533,3 +533,95 @@ async def test_run_batch_compliance_validates_limits_preserves_order_and_isolate
     assert batch.failed_items == 1
     assert batch.is_compliant is False
     assert all(not p.exists() for p in staged_paths)
+
+
+async def test_run_compliance_records_banner_geometry_error_in_failed_checkers(
+    monkeypatch, tmp_path: Path
+):
+    """Exceptions from banner_geometry must land in diagnostics['failed_checkers']."""
+    img_path = tmp_path / "banner.png"
+    img_path.write_bytes(_tiny_png_bytes(200, 100))
+
+    async def fake_parse(_creative):
+        return ParsedCreative(
+            source_kind="image",
+            extracted_text="Имеются противопоказания",
+            ocr_boxes=(
+                OcrBox(
+                    text="Имеются противопоказания",
+                    x1=0,
+                    y1=80,
+                    x2=200,
+                    y2=100,
+                    confidence=0.95,
+                ),
+            ),
+            image_size=(200, 100),
+        )
+
+    async def fake_classify(_parsed_arg):
+        return DrugClass.OTC
+
+    async def empty_checker(_parsed_arg, _drug_class, **_kwargs):
+        return []
+
+    def broken_geometry(_parsed_arg, _drug_class, image_bytes=None):
+        raise RuntimeError("geometry crash")
+
+    monkeypatch.setattr(pipeline_mod.parser_agent, "parse", fake_parse)
+    monkeypatch.setattr(pipeline_mod.drug_classifier_agent, "classify", fake_classify)
+    monkeypatch.setattr(pipeline_mod, "ALL_CHECKERS", (empty_checker,))
+    monkeypatch.setattr(
+        pipeline_mod.banner_geometry, "evaluate_banner_geometry", broken_geometry
+    )
+
+    report = await pipeline_mod.run_compliance(
+        ImageCreative(image_path=img_path),
+        include_rewrite=False,
+    )
+
+    assert report.banner_geometry is None
+    assert "banner_geometry" in report.diagnostics["failed_checkers"]
+
+
+async def test_run_compliance_records_banner_contrast_read_error_in_diagnostics(
+    monkeypatch, tmp_path: Path
+):
+    """OSError reading image bytes for contrast must be recorded in diagnostics."""
+    missing_path = tmp_path / "missing_banner.png"
+
+    async def fake_parse(_creative):
+        return ParsedCreative(
+            source_kind="image",
+            extracted_text="Имеются противопоказания",
+            ocr_boxes=(
+                OcrBox(
+                    text="Имеются противопоказания",
+                    x1=0,
+                    y1=80,
+                    x2=200,
+                    y2=100,
+                    confidence=0.95,
+                ),
+            ),
+            image_size=(200, 100),
+        )
+
+    async def fake_classify(_parsed_arg):
+        return DrugClass.OTC
+
+    async def empty_checker(_parsed_arg, _drug_class, **_kwargs):
+        return []
+
+    monkeypatch.setattr(pipeline_mod.parser_agent, "parse", fake_parse)
+    monkeypatch.setattr(pipeline_mod.drug_classifier_agent, "classify", fake_classify)
+    monkeypatch.setattr(pipeline_mod, "ALL_CHECKERS", (empty_checker,))
+
+    report = await pipeline_mod.run_compliance(
+        ImageCreative(image_path=missing_path),
+        include_rewrite=False,
+    )
+
+    assert report.banner_geometry is not None
+    assert report.banner_geometry.min_contrast_ratio is None
+    assert report.diagnostics.get("banner_contrast_unavailable") is True

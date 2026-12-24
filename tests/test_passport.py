@@ -229,3 +229,85 @@ def test_render_passport_supports_batch_banner_report() -> None:
     assert "1080x1080" in extracted
     assert "300x600" in extracted
     assert "Предварительная автоматизированная проверка" in extracted
+
+
+def test_render_passport_incomplete_single_report_warns_in_html_and_pdf() -> None:
+    meta = _meta(waiver_note=None)
+    report = ComplianceReport(
+        creative_id="inc-1",
+        source_kind="image",
+        drug_class=DrugClass.OTC,
+        extracted_text="Текст без критичных нарушений.",
+        violations=[],
+        diagnostics={
+            "failed_checkers": ["ohlp_matcher", "banner_geometry<script>"],
+            "banner_contrast_unavailable": True,
+        },
+    )
+
+    html = render_passport_html(report, meta)
+    assert "СООТВЕТСТВУЕТ" not in html
+    assert "ПРОВЕРКА НЕПОЛНАЯ" in html
+    assert "ohlp_matcher" in html
+    assert "banner_geometry&lt;script&gt;" in html
+    assert "<script>" not in html
+    assert "verdict-warn" in html
+    assert "контрастност" in html.lower()
+
+    pdf_bytes = render_passport_pdf(report, meta)
+    assert pdf_bytes.startswith(b"%PDF-")
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        extracted = "\n".join(page.get_text("text") for page in doc)
+    finally:
+        doc.close()
+
+    assert "СООТВЕТСТВУЕТ" not in extracted
+    assert "ПРОВЕРКА НЕПОЛНАЯ" in extracted
+    assert "ohlp_matcher" in extracted
+    assert "banner_geometry<script>" in extracted
+
+
+def test_render_passport_incomplete_batch_report_warns_instead_of_compliant() -> None:
+    meta = _meta(waiver_note=None)
+    clean = ComplianceReport(
+        creative_id="b-ok",
+        source_kind="image",
+        drug_class=DrugClass.OTC,
+        extracted_text="Имеются противопоказания.",
+        violations=[],
+    )
+    incomplete = ComplianceReport(
+        creative_id="b-inc",
+        source_kind="image",
+        drug_class=DrugClass.OTC,
+        extracted_text="Имеются противопоказания.",
+        violations=[],
+        diagnostics={"failed_checkers": ["ohlp_matcher"]},
+    )
+    batch = BatchComplianceReport(
+        batch_id="batch-incomplete",
+        items=(
+            BatchItemReport(filename="ok.png", image_size=(1080, 1080), report=clean),
+            BatchItemReport(filename="partial.png", image_size=(300, 600), report=incomplete),
+        ),
+    )
+
+    html = render_passport_html(batch, meta)
+    assert "СООТВЕТСТВУЕТ" not in html
+    assert "ПРОВЕРКА НЕПОЛНАЯ" in html
+    assert "НЕПОЛНАЯ" in html
+    assert "ohlp_matcher" in html
+    assert "verdict-warn" in html
+
+    pdf_bytes = render_passport_pdf(batch, meta)
+    assert pdf_bytes.startswith(b"%PDF-")
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        extracted = "\n".join(page.get_text("text") for page in doc)
+    finally:
+        doc.close()
+
+    assert "СООТВЕТСТВУЕТ" not in extracted
+    assert "ПРОВЕРКА НЕПОЛНАЯ" in extracted
+    assert "ohlp_matcher" in extracted

@@ -399,12 +399,14 @@ async def run_compliance(
         )
 
     banner_geometry_metrics: BannerGeometryMetrics | None = None
+    banner_contrast_unavailable = False
     if parsed.image_size is not None:
         image_bytes: bytes | None = None
         if isinstance(creative, ImageCreative) and parsed.ocr_boxes:
             try:
                 image_bytes = await asyncio.to_thread(creative.image_path.read_bytes)
             except OSError as exc:
+                banner_contrast_unavailable = True
                 logger.warning(
                     "banner_geometry: failed to read %s: %s",
                     creative.image_path,
@@ -419,6 +421,7 @@ async def run_compliance(
             flat.extend(geo_violations)
         except Exception as exc:  # noqa: BLE001 — geometry error must not abort report
             logger.warning("banner_geometry check failed: %s", exc)
+            failed_checkers.append("banner_geometry")
 
     await _emit(
         on_progress,
@@ -636,6 +639,8 @@ async def run_compliance(
     diagnostics: dict[str, object] = {}
     if failed_checkers:
         diagnostics["failed_checkers"] = failed_checkers
+    if banner_contrast_unavailable:
+        diagnostics["banner_contrast_unavailable"] = True
 
     report = ComplianceReport(
         creative_id=parsed.creative_id,
