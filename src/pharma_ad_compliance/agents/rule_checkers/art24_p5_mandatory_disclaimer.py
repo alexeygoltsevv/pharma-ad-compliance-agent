@@ -45,6 +45,7 @@ async def check(
     drug_class: DrugClass,
     *,
     user_feedback: list[str] | None = None,
+    rag_context: str | None = None,
 ) -> list[Violation]:
     if drug_class == DrugClass.BAD:
         return []
@@ -54,4 +55,5 @@ async def check(
         rule_id=RULE_ID,
         focus_instruction=FOCUS,
         user_feedback=user_feedback,
+        rag_context=rag_context,
     )

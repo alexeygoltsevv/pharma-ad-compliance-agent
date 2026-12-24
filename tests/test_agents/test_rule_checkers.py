@@ -46,7 +46,8 @@ def test_all_checkers_have_pipeline_compatible_signature(checker):
 def test_all_checkers_count_matches_registry():
     """If a checker is added/removed the registry should stay in sync with RuleId coverage.
 
-    This is a smoke check — six entries is the current Phase-1 contract. Updating
-    it requires also extending docs/agents.md.
+    Nine entries: 6 FZ-38 art. 24 checkers + art. 5 comparisons + art. 25 BAD +
+    art. 18.1 ERIR. `ohlp_matcher` and `banner_geometry` are invoked explicitly
+    by `pipeline.py` (they require product context / deterministic image metrics).
     """
-    assert len(ALL_CHECKERS) == 6
+    assert len(ALL_CHECKERS) == 9
