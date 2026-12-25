@@ -23,7 +23,6 @@ from pharma_ad_compliance.schemas import (
     BatchItemReport,
     ComplianceReport,
     RewriteVariant,
-    RuleId,
     Severity,
     Violation,
 )
@@ -31,8 +30,8 @@ from pharma_ad_compliance.schemas import (
 from ._shared import (
     DRUG_CLASS_LABELS,
     FRAME_LABELS,
-    RULE_ARTICLE_REFS,
     RULE_LABELS,
+    format_rule_source,
     sort_violations_by_priority,
     summary_counts,
 )
@@ -289,15 +288,6 @@ def _safe_url(raw: str | None) -> str | None:
     return None
 
 
-def _rule_source_label(rule_id: RuleId) -> str:
-    article_ref = RULE_ARTICLE_REFS.get(rule_id.value, "")
-    if not article_ref:
-        return ""
-    if rule_id == RuleId.BRAND_STOPWORD:
-        return article_ref
-    return f"{article_ref} ФЗ-38"
-
-
 def _format_precedents_html(violation: Violation) -> str:
     if not violation.precedents:
         return ""
@@ -382,7 +372,7 @@ def _render_violations_table(report: ComplianceReport) -> str:
         sev_label = _SEVERITY_TEXT.get(v.severity, v.severity.value)
         sev_cls = _SEVERITY_CLASS.get(v.severity, "sev-rec")
         rule_label = RULE_LABELS.get(v.rule_id.value, v.rule_id.value)
-        source_label = _rule_source_label(v.rule_id)
+        source_label = format_rule_source(v.rule_id, report.drug_class)
         source_html = f'<div class="muted">{_esc(source_label)}</div>' if source_label else ""
         quote_html = _esc(v.quote) if v.quote else '<span class="muted">(отсутствует в креативе)</span>'
         detail_parts = [f"<div>{_esc(v.explanation)}</div>"]

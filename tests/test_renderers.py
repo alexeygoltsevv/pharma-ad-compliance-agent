@@ -14,6 +14,7 @@ from pharma_ad_compliance.renderers import (
     format_plain_text_report,
     format_precedent_full,
     format_precedents_line,
+    format_rule_source,
     format_severity_badge,
     format_table_rows,
     render_violations_table_html,
@@ -316,6 +317,21 @@ def test_format_table_rows_omits_fz38_for_brand_stopword():
     assert "ст. 24 ч. 6 (ОХЛП / ИМП) ФЗ-38" in statutory_comment
     assert "редполитика бренда (MLR)" in stopword_comment
     assert "ФЗ-38" not in stopword_comment
+
+
+def test_format_rule_source_handles_stopword_and_bad_disclaimer():
+    assert format_rule_source(RuleId.BRAND_STOPWORD) == "редполитика бренда (MLR)"
+    assert format_rule_source(RuleId.BRAND_STOPWORD, DrugClass.BAD) == "редполитика бренда (MLR)"
+    assert (
+        format_rule_source(RuleId.ART24_DISCLAIMER_AREA, DrugClass.BAD)
+        == "ст. 25 ч. 1.1 (площадь ≥ 10%) ФЗ-38"
+    )
+    assert (
+        format_rule_source(RuleId.ART24_DISCLAIMER_AREA, DrugClass.OTC)
+        == "ст. 24 ч. 7 (площадь ≥ 5%) ФЗ-38"
+    )
+    assert format_rule_source(RuleId.OHLP_MISMATCH) == "ст. 24 ч. 6 (ОХЛП / ИМП) ФЗ-38"
+    assert format_rule_source("UNKNOWN_RULE") == ""
 
 
 def test_format_table_rows_handles_missing_quote_and_fix():

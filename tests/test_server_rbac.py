@@ -20,6 +20,7 @@ from sqlalchemy import select
 from pharma_ad_compliance.agents import parser_agent
 from pharma_ad_compliance.auth import create_access_token, hash_password
 from pharma_ad_compliance.db.models import (
+    EMBEDDING_DIM,
     AuditLog,
     Brand,
     CheckRun,
@@ -479,7 +480,7 @@ async def rbac_env(
 
     async def fake_embed(texts: list[str]) -> list[list[float]]:
         embed_calls.append(list(texts))
-        return [[0.1] * 4 for _ in texts]
+        return [[0.1] * EMBEDDING_DIM for _ in texts]
 
     from pharma_ad_compliance.server import create_app
 
@@ -682,13 +683,13 @@ async def test_author_cannot_approve_report_or_upload_ohlp(rbac_env: dict[str, A
     async with session_factory() as session:
         chunks = (await session.execute(select(OhlpChunk))).scalars().all()
         assert len(chunks) == 3
-        assert all(c.embedding == [0.1] * 4 for c in chunks)
+        assert all(c.embedding == [0.1] * EMBEDDING_DIM for c in chunks)
 
         kb = (await session.execute(select(KnowledgeEntry))).scalars().all()
         assert len(kb) == 1
         assert kb[0].org_id == ids["org_a"]
         assert kb[0].source == "approved"
-        assert kb[0].embedding == [0.1] * 4
+        assert kb[0].embedding == [0.1] * EMBEDDING_DIM
 
         actions = set((await session.execute(select(AuditLog.action))).scalars().all())
         assert {
@@ -1040,7 +1041,7 @@ async def test_check_stream_docx_pptx_and_product_context_persistence(
     assert r_pptx.status_code == 200
     assert stub.calls[-1][1]["kind"] == "pptx"
 
-    # Streaming check persists CheckRun + AuditLog too.
+    # Streaming check persists CheckRun + AuditLog and emits check_run_id in result SSE frame.
     r_stream = client.post(
         "/api/v1/check/stream",
         headers=author_hdr,
@@ -1048,10 +1049,21 @@ async def test_check_stream_docx_pptx_and_product_context_persistence(
     )
     assert r_stream.status_code == 200
     assert "event: result" in r_stream.text
+    result_frame = [
+        block
+        for block in r_stream.text.strip().split("\n\n")
+        if block.startswith("event: result")
+    ][-1]
+    result_data_line = next(
+        line for line in result_frame.splitlines() if line.startswith("data:")
+    )
+    stream_payload = json.loads(result_data_line.removeprefix("data:").strip())
+    stream_run_id = stream_payload.get("check_run_id")
+    assert stream_run_id
 
     history = client.get("/api/v1/history", headers=author_hdr).json()
     assert len(history) == 2
-    assert any(row["id"] == run_id for row in history)
+    assert {row["id"] for row in history} == {run_id, stream_run_id}
 
     detail = client.get(f"/api/v1/history/{run_id}", headers=author_hdr)
     assert detail.status_code == 200
@@ -1225,34 +1237,42 @@ def test_passport_endpoint_returns_valid_pdf_with_attachment_header(
     hdr = _auth_header(tokens["reviewer_a"])
 
     report = _sample_report()
-    r_pdf = client.post(
+
+    # In RBAC mode, omitting check_run_id must be rejected (HTTP 400).
+    r_missing = client.post(
+        "/api/v1/reports/passport",
+        headers=hdr,
+        json={"report": report.model_dump(mode="json"), "format": "pdf"},
+    )
+    assert r_missing.status_code == 400
+    assert "check_run_id" in r_missing.json()["detail"]
+
+    # CheckRun lookup inside authorized org returns authoritative PDF and HTML.
+    r_run_pdf = client.post(
         "/api/v1/reports/passport",
         headers=hdr,
         json={
-            "report": report.model_dump(mode="json"),
+            "check_run_id": str(ids["run_a2"]),
             "format": "pdf",
             "waiver_note": "Согласовано под ответственность бренд-директора.",
-            "brand_name": "Бренд А1",
-            "product_name": "ТераФарм",
-            "ohlp_version": "v2026",
             "passport_id": 'PP-1"\r\nX-Injected: yes',
         },
     )
-    assert r_pdf.status_code == 200
-    assert r_pdf.headers["content-type"].startswith("application/pdf")
-    assert r_pdf.content.startswith(b"%PDF-")
-    assert "attachment;" in r_pdf.headers["content-disposition"]
-    assert 'filename="passport-' in r_pdf.headers["content-disposition"]
-    assert "\r" not in r_pdf.headers["content-disposition"]
-    assert "x-injected" not in {k.lower() for k in r_pdf.headers}
-    assert r_pdf.headers["x-content-type-options"] == "nosniff"
+    assert r_run_pdf.status_code == 200
+    assert r_run_pdf.headers["content-type"].startswith("application/pdf")
+    assert r_run_pdf.content.startswith(b"%PDF-")
+    assert "attachment;" in r_run_pdf.headers["content-disposition"]
+    assert 'filename="passport-' in r_run_pdf.headers["content-disposition"]
+    assert "\r" not in r_run_pdf.headers["content-disposition"]
+    assert "x-injected" not in {k.lower() for k in r_run_pdf.headers}
+    assert r_run_pdf.headers["x-content-type-options"] == "nosniff"
 
     # HTML export escapes untrusted waiver note.
     r_html = client.post(
         "/api/v1/reports/passport",
         headers=hdr,
         json={
-            "report": report.model_dump(mode="json"),
+            "check_run_id": str(ids["run_a2"]),
             "format": "html",
             "waiver_note": "<script>alert(1)</script>",
         },
@@ -1262,27 +1282,61 @@ def test_passport_endpoint_returns_valid_pdf_with_attachment_header(
     assert "<script>alert(1)</script>" not in r_html.text
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in r_html.text
 
-    # BatchComplianceReport passport PDF.
-    batch = BatchComplianceReport(
-        batch_id="b-1",
-        items=(BatchItemReport(filename="1.png", image_size=(300, 250), report=report),),
+    # BatchComplianceReport passport PDF + batch_item_index drill-down.
+    r_batch_check = client.post(
+        "/api/v1/check/batch",
+        headers=hdr,
+        data={"batch_id": "b-pass", "product_id": str(ids["prod_a1"])},
+        files=[
+            ("files[]", ("one.png", b"\x89PNG-1", "image/png")),
+            ("files[]", ("two.png", b"\x89PNG-2", "image/png")),
+        ],
     )
+    assert r_batch_check.status_code == 200
+    batch_run_id = r_batch_check.headers["x-check-run-id"]
+
     r_batch = client.post(
         "/api/v1/reports/passport",
         headers=hdr,
-        json={"report": batch.model_dump(mode="json"), "format": "pdf"},
+        json={"check_run_id": batch_run_id, "format": "pdf"},
     )
     assert r_batch.status_code == 200
     assert r_batch.content.startswith(b"%PDF-")
 
-    # CheckRun lookup inside authorized org works.
-    r_run_pdf = client.post(
+    r_item_html = client.post(
         "/api/v1/reports/passport",
         headers=hdr,
-        json={"check_run_id": str(ids["run_a2"]), "format": "pdf"},
+        json={"check_run_id": batch_run_id, "batch_item_index": 1, "format": "html"},
     )
-    assert r_run_pdf.status_code == 200
-    assert r_run_pdf.content.startswith(b"%PDF-")
+    assert r_item_html.status_code == 200
+    assert "Один креатив" in r_item_html.text
+    assert "Фарма А" in r_item_html.text
+    assert "ТераФарм" in r_item_html.text
+
+    r_item_pdf = client.post(
+        "/api/v1/reports/passport",
+        headers=hdr,
+        json={"check_run_id": batch_run_id, "batch_item_index": 0, "format": "pdf"},
+    )
+    assert r_item_pdf.status_code == 200
+    assert r_item_pdf.content.startswith(b"%PDF-")
+
+    assert (
+        client.post(
+            "/api/v1/reports/passport",
+            headers=hdr,
+            json={"check_run_id": batch_run_id, "batch_item_index": 9, "format": "html"},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            "/api/v1/reports/passport",
+            headers=hdr,
+            json={"check_run_id": str(ids["run_a2"]), "batch_item_index": 0, "format": "html"},
+        ).status_code
+        == 400
+    )
 
 
 def test_rbac_middleware_does_not_collide_with_api_token(
@@ -1436,7 +1490,7 @@ async def test_short_lived_session_retriever_closes_session_before_llm(
             return self.result
 
     async def fake_embed(texts: list[str]) -> list[list[float]]:
-        return [[0.2] * 4 for _ in texts]
+        return [[0.2] * EMBEDDING_DIM for _ in texts]
 
     try:
         async with raw_factory() as session:
@@ -1532,3 +1586,202 @@ async def test_login_offloads_argon2_verification_with_dummy_hash(
     verify_calls = [args for fn, args in to_thread_calls if fn is server_mod.verify_password]
     assert len(verify_calls) == 3
     assert verify_calls[2][1] != server_mod._dummy_password_hash()
+
+
+async def test_passport_persists_and_audits_waiver_note(rbac_env: dict[str, Any]) -> None:
+    client: TestClient = rbac_env["client"]
+    ids: dict[str, UUID] = rbac_env["ids"]
+    tokens: dict[str, str] = rbac_env["tokens"]
+    session_factory = rbac_env["session_factory"]
+    hdr = _auth_header(tokens["reviewer_a"])
+
+    waiver_text = "Согласовано MLR №42 до 31.12.2026"
+    r_first = client.post(
+        "/api/v1/reports/passport",
+        headers=hdr,
+        json={
+            "check_run_id": str(ids["run_a2"]),
+            "format": "html",
+            "waiver_note": f"  {waiver_text}  ",
+        },
+    )
+    assert r_first.status_code == 200
+    assert waiver_text in r_first.text
+
+    # History endpoint now exposes persisted waiver_note.
+    r_hist = client.get(f"/api/v1/history/{ids['run_a2']}", headers=hdr)
+    assert r_hist.status_code == 200
+    assert r_hist.json()["waiver_note"] == waiver_text
+
+    # Subsequent export without re-sending waiver_note keeps persisted waiver.
+    r_second = client.post(
+        "/api/v1/reports/passport",
+        headers=hdr,
+        json={"check_run_id": str(ids["run_a2"]), "format": "html"},
+    )
+    assert r_second.status_code == 200
+    assert waiver_text in r_second.text
+
+    expected_sha = hashlib.sha256(waiver_text.encode("utf-8")).hexdigest()
+    async with session_factory() as session:
+        logs = (
+            await session.execute(
+                select(AuditLog).where(
+                    AuditLog.action == "passport.export",
+                    AuditLog.resource_id == str(ids["run_a2"]),
+                )
+            )
+        ).scalars().all()
+        assert len(logs) == 2
+        for log in logs:
+            assert log.details_json["has_waiver"] is True
+            assert log.details_json["waiver_note"] == waiver_text
+            assert log.details_json["waiver_sha256"] == expected_sha
+
+
+async def test_ohlp_upload_rejects_wrong_embedding_dim_with_warning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    monkeypatch.setenv("PHARMA_AD_JWT_SECRET", _JWT_SECRET)
+    engine = create_db_engine(f"sqlite+aiosqlite:///{tmp_path / 'bad_dim_ohlp.db'}")
+    await init_schema(engine)
+    session_factory = create_session_factory(engine)
+    try:
+        async with session_factory() as session:
+            org = Organization(name="DimOrg", slug="dim-org")
+            session.add(org)
+            await session.flush()
+            brand = Brand(org_id=org.id, name="DimBrand")
+            session.add(brand)
+            await session.flush()
+            prod = Product(org_id=org.id, brand_id=brand.id, name="DimProd")
+            session.add(prod)
+            await session.flush()
+            user = User(org_id=org.id, email="r@dim.ru", password_hash=hash_password("pw"))
+            session.add(user)
+            await session.flush()
+            session.add(Membership(user_id=user.id, org_id=org.id, brand_id=None, role="reviewer"))
+            await session.commit()
+            org_id, prod_id, user_id = org.id, prod.id, user.id
+
+        async def embed_768(texts: list[str]) -> list[list[float]]:
+            return [[0.1] * 768 for _ in texts]
+
+        from pharma_ad_compliance.server import create_app
+
+        app = create_app(
+            service=_StubService(),  # type: ignore[arg-type]
+            auth_mode="rbac",
+            session_factory=session_factory,
+            embed_fn=embed_768,
+        )
+        client = TestClient(app)
+        hdr = _auth_header(create_access_token(user_id, org_id, "reviewer"))
+        with caplog.at_level(logging.WARNING, logger="pharma_ad_compliance.server"):
+            resp = client.post(
+                f"/api/v1/products/{prod_id}/ohlp",
+                headers=hdr,
+                data={"version_label": "v-768", "text": "4.1 Показания\nБоль."},
+            )
+        assert resp.status_code == 201
+        assert resp.json()["embeddings_computed"] is False
+        assert "dimension mismatch" in caplog.text.lower()
+        async with session_factory() as session:
+            chunks = (await session.execute(select(OhlpChunk))).scalars().all()
+            assert chunks and all(c.embedding is None for c in chunks)
+    finally:
+        await engine.dispose()
+
+
+def test_upload_ohlp_closes_file_on_403_and_check_batch_closes_form_on_error(
+    rbac_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from starlette.datastructures import FormData
+    from starlette.datastructures import UploadFile as StarletteUploadFile
+
+    client: TestClient = rbac_env["client"]
+    ids: dict[str, UUID] = rbac_env["ids"]
+    tokens: dict[str, str] = rbac_env["tokens"]
+
+    closed_files: list[str] = []
+    real_close = StarletteUploadFile.close
+
+    async def spy_close(self: StarletteUploadFile) -> None:
+        closed_files.append(str(self.filename or ""))
+        await real_close(self)
+
+    monkeypatch.setattr(StarletteUploadFile, "close", spy_close)
+
+    r_403 = client.post(
+        f"/api/v1/products/{ids['prod_a1']}/ohlp",
+        headers=_auth_header(tokens["author_a1"]),
+        data={"version_label": "v-forbidden"},
+        files={"file": ("secret_ohlp.txt", b"4.1 text", "text/plain")},
+    )
+    assert r_403.status_code == 403
+    assert "secret_ohlp.txt" in closed_files
+
+    form_closed = False
+    real_form_close = FormData.close
+
+    async def spy_form_close(self: FormData) -> None:
+        nonlocal form_closed
+        form_closed = True
+        await real_form_close(self)
+
+    monkeypatch.setattr(FormData, "close", spy_form_close)
+    # Sending only an arbitrary field name triggers 400; form.close() must still run.
+    r_bad = client.post(
+        "/api/v1/check/batch",
+        headers=_auth_header(tokens["reviewer_a"]),
+        files={"arbitrary": ("ignored.png", b"\x89PNG", "image/png")},
+    )
+    assert r_bad.status_code == 400
+    assert form_closed is True
+
+
+async def test_lazy_engine_disposed_on_lifespan_shutdown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy.ext.asyncio import AsyncEngine
+
+    import pharma_ad_compliance.server as server_mod
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'life.db'}"
+    seed_engine = create_db_engine(db_url)
+    await init_schema(seed_engine)
+    await seed_engine.dispose()
+
+    monkeypatch.setenv("PHARMA_AD_JWT_SECRET", _JWT_SECRET)
+    monkeypatch.setenv("PHARMA_AD_AUTH_MODE", "rbac")
+    monkeypatch.setenv("PHARMA_AD_DATABASE_URL", db_url)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+
+    created_engines: list[AsyncEngine] = []
+    disposed_engines: list[AsyncEngine] = []
+    real_create_engine = server_mod.create_db_engine
+    real_dispose = AsyncEngine.dispose
+
+    def tracked_create_engine(url: str) -> AsyncEngine:
+        engine = real_create_engine(url)
+        created_engines.append(engine)
+        return engine
+
+    async def spy_dispose(self: AsyncEngine, *args: Any, **kwargs: Any) -> Any:
+        disposed_engines.append(self)
+        return await real_dispose(self, *args, **kwargs)
+
+    monkeypatch.setattr(server_mod, "create_db_engine", tracked_create_engine)
+    monkeypatch.setattr(AsyncEngine, "dispose", spy_dispose)
+    app = server_mod.create_app(service=_StubService())  # type: ignore[arg-type]
+    with TestClient(app) as client:
+        resp = client.post("/api/v1/auth/login", json={"email": "a@b.ru", "password": "pw"})
+        assert resp.status_code == 401
+    assert len(created_engines) == 1
+    assert created_engines[0] in disposed_engines

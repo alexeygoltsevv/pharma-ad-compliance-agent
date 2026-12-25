@@ -199,6 +199,14 @@ def upgrade() -> None:
     op.create_index("ix_memberships_user_id", "memberships", ["user_id"])
     op.create_index("ix_memberships_org_id", "memberships", ["org_id"])
     op.create_index("ix_memberships_brand_id", "memberships", ["brand_id"])
+    op.create_index(
+        "uq_memberships_user_org_all_brands",
+        "memberships",
+        ["user_id", "org_id"],
+        unique=True,
+        postgresql_where=sa.text("brand_id IS NULL"),
+        sqlite_where=sa.text("brand_id IS NULL"),
+    )
 
     op.create_table(
         "check_runs",
@@ -257,6 +265,7 @@ def downgrade() -> None:
     dialect_name = op.get_bind().dialect.name
     op.drop_table("audit_logs")
     op.drop_table("check_runs")
+    op.drop_index("uq_memberships_user_org_all_brands", table_name="memberships")
     op.drop_table("memberships")
     op.drop_table("knowledge_entries")
     op.drop_table("ohlp_chunks")

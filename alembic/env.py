@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from logging.config import fileConfig
 
 from sqlalchemy import pool
@@ -11,6 +10,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from alembic import context
 from pharma_ad_compliance.db.models import Base
+from pharma_ad_compliance.db.session import get_database_url
 
 config = context.config
 
@@ -21,12 +21,15 @@ target_metadata = Base.metadata
 
 
 def _get_url() -> str:
-    url = os.environ.get("DATABASE_URL", "").strip() or (
-        config.get_main_option("sqlalchemy.url") or ""
-    ).strip()
-    if not url:
-        raise RuntimeError("DATABASE_URL must be set to run Alembic migrations")
-    return url
+    try:
+        return get_database_url()
+    except RuntimeError:
+        url = (config.get_main_option("sqlalchemy.url") or "").strip()
+        if not url:
+            raise RuntimeError(
+                "PHARMA_AD_DATABASE_URL or DATABASE_URL must be set to run Alembic migrations"
+            ) from None
+        return url
 
 
 def run_migrations_offline() -> None:

@@ -13,7 +13,7 @@ from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pharma_ad_compliance.auth import TenantScope
-from pharma_ad_compliance.db.models import Brand, KnowledgeEntry, Organization, User
+from pharma_ad_compliance.db.models import EMBEDDING_DIM, Brand, KnowledgeEntry, Organization, User
 from pharma_ad_compliance.db.repositories import (
     KnowledgeRepository,
     OhlpChunkData,
@@ -437,6 +437,10 @@ async def test_embed_texts_validates_response_and_redacts_secrets(
 # ─── Hybrid retriever (tenant isolation + RRF) ───────────────────────────────
 
 
+def _pad_vec(*values: float) -> list[float]:
+    return list(values) + [0.0] * (EMBEDDING_DIM - len(values))
+
+
 async def test_hybrid_retriever_combines_vector_and_lexical_scores_within_tenant(
     db_session: AsyncSession,
 ) -> None:
@@ -474,7 +478,7 @@ async def test_hybrid_retriever_combines_vector_and_lexical_scores_within_tenant
                 section_code="4.1",
                 section_title="Показания к применению",
                 content="Устаревшие показания суставы артроз боль",
-                embedding=[1.0, 0.0, 0.0],
+                embedding=_pad_vec(1.0, 0.0, 0.0),
             )
         ],
         activate=True,
@@ -490,19 +494,19 @@ async def test_hybrid_retriever_combines_vector_and_lexical_scores_within_tenant
                 section_code="4.1",
                 section_title="Показания к применению",
                 content="Терапия артроза коленного сустава и боли",  # vec rank 2, fts rank 2 -> RRF winner!
-                embedding=[0.8, 0.6, 0.0],
+                embedding=_pad_vec(0.8, 0.6, 0.0),
             ),
             OhlpChunkData(
                 section_code="4.3",
                 section_title="Противопоказания",
                 content="Непереносимость лактозы",  # vec rank 1, NO lexical hit
-                embedding=[1.0, 0.0, 0.0],
+                embedding=_pad_vec(1.0, 0.0, 0.0),
             ),
             OhlpChunkData(
                 section_code="4.8",
                 section_title="Нежелательные реакции",
                 content="Снижение боли в суставах артроза при длительном приёме",  # fts rank 1, NO vec match
-                embedding=[0.0, 1.0, 0.0],
+                embedding=_pad_vec(0.0, 1.0, 0.0),
             ),
         ],
         activate=True,
@@ -518,7 +522,7 @@ async def test_hybrid_retriever_combines_vector_and_lexical_scores_within_tenant
                 section_code="4.1",
                 section_title="Секрет Беты",
                 content="Секретные показания артроз боль суставы",
-                embedding=[1.0, 0.0, 0.0],
+                embedding=_pad_vec(1.0, 0.0, 0.0),
             )
         ],
         activate=True,
@@ -538,7 +542,7 @@ async def test_hybrid_retriever_combines_vector_and_lexical_scores_within_tenant
             rule_ids_json=[RuleId.ART24_P3_NO_SIDE_EFFECTS.value],
             short_quote="Лечение боли в суставах при артрозе",
             content="Гарантия восстановления хрящевой ткани при артрозе суставов",
-            embedding=[0.85, 0.52, 0.0],
+            embedding=_pad_vec(0.85, 0.52, 0.0),
         )
     )
     db_session.add(
@@ -554,7 +558,7 @@ async def test_hybrid_retriever_combines_vector_and_lexical_scores_within_tenant
             rule_ids_json=[RuleId.ART24_P3_NO_SIDE_EFFECTS.value],
             short_quote="Совершенно другая формулировка",
             content="Отсутствие лексических совпадений",
-            embedding=[1.0, 0.0, 0.0],
+            embedding=_pad_vec(1.0, 0.0, 0.0),
         )
     )
     db_session.add(
@@ -569,7 +573,7 @@ async def test_hybrid_retriever_combines_vector_and_lexical_scores_within_tenant
             rule_ids_json=[RuleId.ART24_P1_MINORS.value],
             short_quote="Обращение к детям",
             content="Несовершеннолетние артроз боль суставы",
-            embedding=[1.0, 0.0, 0.0],
+            embedding=_pad_vec(1.0, 0.0, 0.0),
         )
     )
     await db_session.flush()
@@ -584,7 +588,7 @@ async def test_hybrid_retriever_combines_vector_and_lexical_scores_within_tenant
         short_quote="Одобрено для всей компании Alpha",
         content="Боль в суставах и артроз",
         original_text="Другой креатив про суставы и артроз",
-        embedding=[0.9, 0.4, 0.0],
+        embedding=_pad_vec(0.9, 0.4, 0.0),
     )
     await kb_repo.add_approved(
         scope_a,
@@ -595,7 +599,7 @@ async def test_hybrid_retriever_combines_vector_and_lexical_scores_within_tenant
         short_quote="Одобрено для бренда A1",
         content="Терапия артроза суставов",
         original_text="Креатив бренда А1",
-        embedding=[0.7, 0.7, 0.0],
+        embedding=_pad_vec(0.7, 0.7, 0.0),
     )
     await kb_repo.add_approved(
         scope_a,
@@ -606,7 +610,7 @@ async def test_hybrid_retriever_combines_vector_and_lexical_scores_within_tenant
         short_quote="Одобрено только для бренда A2",
         content="Артроз боль суставы",
         original_text="Креатив бренда А2",
-        embedding=[1.0, 0.0, 0.0],
+        embedding=_pad_vec(1.0, 0.0, 0.0),
     )
     query_text = "Средство для снижения боли в суставах при артрозе"
     await kb_repo.add_approved(
@@ -618,7 +622,7 @@ async def test_hybrid_retriever_combines_vector_and_lexical_scores_within_tenant
         short_quote="Самоссылка",
         content=query_text,
         original_text=f"  {query_text}  ",
-        embedding=[1.0, 0.0, 0.0],
+        embedding=_pad_vec(1.0, 0.0, 0.0),
     )
     # Org B approved entry — MUST NEVER leak!
     await kb_repo.add_approved(
@@ -630,12 +634,12 @@ async def test_hybrid_retriever_combines_vector_and_lexical_scores_within_tenant
         short_quote="Секретный пример Beta",
         content="Артроз боль суставы",
         original_text="Секретный креатив Беты",
-        embedding=[1.0, 0.0, 0.0],
+        embedding=_pad_vec(1.0, 0.0, 0.0),
     )
 
     async def stub_embed(texts: list[str]) -> list[list[float]]:
         assert texts == [query_text]
-        return [[1.0, 0.0, 0.0]]
+        return [_pad_vec(1.0, 0.0, 0.0)]
 
     retriever = HybridRetriever(db_session, embed_fn=stub_embed)
     ctx = await retriever.retrieve(
@@ -794,7 +798,7 @@ short_quote: "Гарантия эффекта"
     (fas_dir / "broken.md").write_text("---\nno closing fence", encoding="utf-8")
 
     async def stub_embed(texts: list[str]) -> list[list[float]]:
-        return [[0.5, 0.5] for _ in texts]
+        return [_pad_vec(0.5, 0.5) for _ in texts]
 
     count = await seed_fas_decisions(db_session, root=custom_root, embed_fn=stub_embed)
     assert count == 1
@@ -804,7 +808,7 @@ short_quote: "Гарантия эффекта"
         if r.case_id == "test-valid-2026"
     ]
     assert len(seeded) == 1
-    assert seeded[0].embedding == [0.5, 0.5]
+    assert seeded[0].embedding == _pad_vec(0.5, 0.5)
     assert seeded[0].fine_rub == 150000
 
     # Failing embed_fn still inserts rows gracefully with embedding=None.
@@ -831,6 +835,94 @@ short_quote: "Нет предупреждения"
         if r.case_id == "test-offline-2026"
     ][0]
     assert offline_row.embedding is None
+
+
+async def test_seed_fas_decisions_and_hybrid_retriever_warn_on_wrong_embedding_dim(
+    db_session: AsyncSession,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    ids = await _seed_orgs_and_brands(db_session)
+    scope_a = _scope(ids["org_a"], ids["user_a"])
+
+    custom_root = tmp_path / "bad_dim_case_law"
+    fas_dir = custom_root / "fas_decisions"
+    fas_dir.mkdir(parents=True)
+    (fas_dir / "wrong-dim.md").write_text(
+        """---
+case_id: test-wrong-dim-2026
+date: 2026-02-01
+party: ООО Размер
+rule_ids: [ART24_P3_NO_SIDE_EFFECTS]
+short_quote: "Артроз и боль в суставах"
+---
+Решение с неверной размерностью вектора.
+""",
+        encoding="utf-8",
+    )
+
+    async def embed_768(texts: list[str]) -> list[list[float]]:
+        return [[0.1] * 768 for _ in texts]
+
+    with caplog.at_level(logging.WARNING, logger="pharma_ad_compliance.rag.retriever"):
+        inserted = await seed_fas_decisions(db_session, root=custom_root, embed_fn=embed_768)
+    assert inserted == 1
+    seeded = [
+        r
+        for r in await KnowledgeRepository(db_session).list_visible(scope_a, source="fas")
+        if r.case_id == "test-wrong-dim-2026"
+    ][0]
+    assert seeded.embedding is None
+    assert "dimension mismatch" in caplog.text.lower()
+
+    # Wrong-dim query embedding falls back to lexical-only with warning.
+    caplog.clear()
+    product_repo = ProductRepository(db_session)
+    prod = await product_repo.create(scope_a, brand_id=ids["brand_a1"], name="DimDrug")
+    await product_repo.create_ohlp_version(
+        scope_a,
+        prod.id,
+        version_label="v1",
+        raw_text="ohlp",
+        chunks=[
+            OhlpChunkData(
+                section_code="4.1",
+                section_title="Показания",
+                content="Боль в суставах",
+                embedding=[0.2] * 768,
+            )
+        ],
+        activate=True,
+    )
+    with caplog.at_level(logging.WARNING, logger="pharma_ad_compliance.rag.retriever"):
+        retriever_bad_q = HybridRetriever(db_session, embed_fn=embed_768)
+        ctx_q = await retriever_bad_q.retrieve(
+            scope=scope_a,
+            query_text="Боль в суставах",
+            product_id=prod.id,
+            rule_id=RuleId.ART24_P3_NO_SIDE_EFFECTS,
+        )
+    assert len(ctx_q.ohlp_sections) == 1
+    assert "dimension mismatch" in caplog.text.lower()
+
+    # Valid 1024-d query embedding with wrong-dim stored chunk logs warning instead of skipping silently.
+    caplog.clear()
+
+    async def embed_1024(texts: list[str]) -> list[list[float]]:
+        return [_pad_vec(1.0) for _ in texts]
+
+    with caplog.at_level(logging.WARNING, logger="pharma_ad_compliance.rag.retriever"):
+        retriever_ok_q = HybridRetriever(db_session, embed_fn=embed_1024)
+        ctx_s = await retriever_ok_q.retrieve(
+            scope=scope_a,
+            query_text="Боль в суставах",
+            product_id=prod.id,
+            rule_id=RuleId.ART24_P3_NO_SIDE_EFFECTS,
+        )
+    assert len(ctx_s.ohlp_sections) == 1
+    assert "stored embedding dimension mismatch" in caplog.text.lower()
 
 
 def test_rag_package_reexports() -> None:

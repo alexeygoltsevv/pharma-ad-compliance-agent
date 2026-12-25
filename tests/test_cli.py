@@ -864,3 +864,26 @@ def test_seed_fas_embeds_when_configured_and_degrades_offline(
     emb = asyncio.run(_fetch_embedding(db_embedded))
     assert emb is not None and len(emb) == 1024
     assert asyncio.run(_fetch_embedding(db_offline)) is None
+
+
+def test_init_admin_uses_pharma_ad_database_url_env(
+    runner: CliRunner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "env-alias.db"
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("PHARMA_AD_DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
+
+    res = runner.invoke(
+        app,
+        [
+            "init-admin",
+            "--org",
+            "Alias Org",
+            "--email",
+            "alias@example.com",
+            "--password",
+            "AliasPass-123!",
+        ],
+    )
+    assert res.exit_code == 0, _plain(res.stdout + getattr(res, "stderr", ""))
+    assert db_path.exists()

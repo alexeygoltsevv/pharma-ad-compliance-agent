@@ -233,8 +233,24 @@ def _rank_items_python(
     vec_scores: dict[int, float] = {}
     if query_embedding is not None:
         q_dim = len(query_embedding)
-        for idx, (emb, _, _) in enumerate(items):
-            if emb is not None and len(emb) == q_dim:
+        if q_dim != EMBEDDING_DIM:
+            logger.warning(
+                "RAG query embedding dimension mismatch (%d != %d) — skipping vector scores",
+                q_dim,
+                EMBEDDING_DIM,
+            )
+        else:
+            for idx, (emb, _, _) in enumerate(items):
+                if emb is None:
+                    continue
+                if len(emb) != EMBEDDING_DIM:
+                    logger.warning(
+                        "RAG stored embedding dimension mismatch at index %d (%d != %d) — skipping vector score",
+                        idx,
+                        len(emb),
+                        EMBEDDING_DIM,
+                    )
+                    continue
                 vec_scores[idx] = _cosine_similarity(query_embedding, emb)
 
     fts_scores: dict[int, int] = {}
@@ -299,6 +315,13 @@ class HybridRetriever:
         if len(vectors) != 1 or not vectors[0]:
             logger.warning("RAG embedding returned unexpected shape — falling back to lexical-only")
             return None
+        if len(vectors[0]) != EMBEDDING_DIM:
+            logger.warning(
+                "RAG query embedding dimension mismatch (%d != %d) — falling back to lexical-only",
+                len(vectors[0]),
+                EMBEDDING_DIM,
+            )
+            return None
         return vectors[0]
 
     async def _rank_ohlp_pg(
@@ -315,17 +338,24 @@ class HybridRetriever:
         fts_ranks: dict[int, int] = {}
         id_to_idx = {chunk.id: idx for idx, chunk in enumerate(chunks)}
 
-        if query_embedding is not None and len(query_embedding) == EMBEDDING_DIM:
-            vec_rows = (
-                await self._session.execute(
-                    _build_pg_ohlp_vec_stmt(
-                        scope, ohlp_version_id, query_embedding, limit=candidate_limit
-                    )
+        if query_embedding is not None:
+            if len(query_embedding) != EMBEDDING_DIM:
+                logger.warning(
+                    "RAG query embedding dimension mismatch (%d != %d) — skipping vector ranking for OHLP",
+                    len(query_embedding),
+                    EMBEDDING_DIM,
                 )
-            ).scalars().all()
-            for rank, cid in enumerate(vec_rows, start=1):
-                if cid in id_to_idx:
-                    vec_ranks[id_to_idx[cid]] = rank
+            else:
+                vec_rows = (
+                    await self._session.execute(
+                        _build_pg_ohlp_vec_stmt(
+                            scope, ohlp_version_id, query_embedding, limit=candidate_limit
+                        )
+                    )
+                ).scalars().all()
+                for rank, cid in enumerate(vec_rows, start=1):
+                    if cid in id_to_idx:
+                        vec_ranks[id_to_idx[cid]] = rank
 
         if query_text.strip():
             fts_rows = (
@@ -361,17 +391,24 @@ class HybridRetriever:
         vec_ranks: dict[int, int] = {}
         fts_ranks: dict[int, int] = {}
 
-        if query_embedding is not None and len(query_embedding) == EMBEDDING_DIM:
-            vec_rows = (
-                await self._session.execute(
-                    _build_pg_knowledge_vec_stmt(
-                        scope, candidate_ids, query_embedding, limit=candidate_limit
-                    )
+        if query_embedding is not None:
+            if len(query_embedding) != EMBEDDING_DIM:
+                logger.warning(
+                    "RAG query embedding dimension mismatch (%d != %d) — skipping vector ranking for knowledge entries",
+                    len(query_embedding),
+                    EMBEDDING_DIM,
                 )
-            ).scalars().all()
-            for rank, eid in enumerate(vec_rows, start=1):
-                if eid in id_to_idx:
-                    vec_ranks[id_to_idx[eid]] = rank
+            else:
+                vec_rows = (
+                    await self._session.execute(
+                        _build_pg_knowledge_vec_stmt(
+                            scope, candidate_ids, query_embedding, limit=candidate_limit
+                        )
+                    )
+                ).scalars().all()
+                for rank, eid in enumerate(vec_rows, start=1):
+                    if eid in id_to_idx:
+                        vec_ranks[id_to_idx[eid]] = rank
 
         if query_text.strip():
             fts_rows = (
@@ -605,15 +642,27 @@ async def seed_fas_decisions(
         texts = [text for _, text in pending]
         try:
             vectors = await embed_fn(texts)
-            if len(vectors) == len(pending):
-                for (entry, _), vec in zip(pending, vectors, strict=True):
-                    entry.embedding = list(vec)
-            else:
+            if len(vectors) != len(pending):
                 logger.warning(
                     "FAS seed embedding count mismatch (%d != %d) — storing without embeddings",
                     len(vectors),
                     len(pending),
                 )
+            elif (
+                mismatch_idx := next(
+                    (i for i, vec in enumerate(vectors) if len(vec) != EMBEDDING_DIM),
+                    None,
+                )
+            ) is not None:
+                logger.warning(
+                    "FAS seed embedding dimension mismatch at index %d (%d != %d) — storing without embeddings",
+                    mismatch_idx,
+                    len(vectors[mismatch_idx]),
+                    EMBEDDING_DIM,
+                )
+            else:
+                for (entry, _), vec in zip(pending, vectors, strict=True):
+                    entry.embedding = list(vec)
         except Exception as exc:  # noqa: BLE001 — offline seed must still succeed
             logger.warning("FAS seed embedding failed (%s) — storing without embeddings", exc)
 

@@ -272,4 +272,35 @@ def test_format_html_report_escapes_xss_in_quotes_and_feedback():
     assert "</html>" in html
 
 
+def test_exports_omit_fz38_for_brand_stopword_and_cite_art25_for_bad_disclaimer():
+    report = ComplianceReport(
+        source_kind="image",
+        drug_class=DrugClass.BAD,
+        extracted_text="БАД чудо-средство.",
+        violations=[
+            _v(
+                Severity.WARNING,
+                rule_id=RuleId.BRAND_STOPWORD,
+                quote="чудо-средство",
+                explanation="Запрещено редполитикой бренда.",
+            ),
+            _v(
+                Severity.CRITICAL,
+                rule_id=RuleId.ART24_DISCLAIMER_AREA,
+                quote="БАД. Не является лекарственным средством.",
+                explanation="Площадь дисклеймера меньше нормы для БАД.",
+            ),
+        ],
+    )
+    for out in (
+        format_plain_text_report(report),
+        format_markdown_report(report),
+        format_html_report(report),
+    ):
+        assert "редполитика бренда (MLR) ФЗ-38" not in out
+        assert "редполитика бренда (MLR)" in out
+        assert "ст. 25 ч. 1.1 (площадь ≥ 10%) ФЗ-38" in out
+        assert "ст. 24 ч. 7 (площадь ≥ 5%)" not in out
+
+
 

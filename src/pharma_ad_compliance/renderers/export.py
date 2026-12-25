@@ -24,10 +24,10 @@ from pharma_ad_compliance.schemas import (
 from ._shared import (
     DRUG_CLASS_LABELS,
     FRAME_LABELS,
-    RULE_ARTICLE_REFS,
     RULE_LABELS,
     format_precedent_full,
     format_precedents_line,
+    format_rule_source,
     format_severity_badge,
     score_badge,
     sort_violations_by_priority,
@@ -172,10 +172,6 @@ def _rule_label(v: Violation) -> str:
     return RULE_LABELS.get(v.rule_id.value, v.rule_id.value)
 
 
-def _rule_article_ref(v: Violation) -> str:
-    return RULE_ARTICLE_REFS.get(v.rule_id.value, "")
-
-
 def _verdict_text(report: ComplianceReport) -> str:
     counts = summary_counts(report)
     if report.is_compliant and not report.violations:
@@ -270,9 +266,9 @@ def format_plain_text_report(
         out.extend(["НАЙДЕННЫЕ НАРУШЕНИЯ", "-" * 60])
         for i, v in enumerate(sorted_violations, 1):
             out.append(f"{i}. [{v.severity.value}] {_rule_label(v)}")
-            art_ref = _rule_article_ref(v)
-            if art_ref:
-                out.append(f"   Источник: {art_ref} ФЗ-38")
+            source_label = format_rule_source(v.rule_id, report.drug_class)
+            if source_label:
+                out.append(f"   Источник: {source_label}")
             if v.quote:
                 out.append(f"   Цитата: «{v.quote}»")
             out.append(f"   Почему: {v.explanation}")
@@ -366,8 +362,8 @@ def format_markdown_report(
         out.extend(["Нарушений по ст. 24 ФЗ-38 не выявлено.", ""])
     else:
         for i, v in enumerate(sorted_violations, 1):
-            art_ref = _rule_article_ref(v)
-            ref_suffix = f" ({art_ref} ФЗ-38)" if art_ref else ""
+            source_label = format_rule_source(v.rule_id, report.drug_class)
+            ref_suffix = f" ({source_label})" if source_label else ""
             out.append(
                 f"### {i}. {format_severity_badge(v.severity)} — {_rule_label(v)}{ref_suffix}"
             )
@@ -446,8 +442,8 @@ def format_html_report(
         cards: list[str] = []
         for i, v in enumerate(sorted_violations, 1):
             sev_class = _SEVERITY_CSS_CLASS[v.severity]
-            art_ref = _rule_article_ref(v)
-            art_html = f' <span class="muted">· {_esc(art_ref)} ФЗ-38</span>' if art_ref else ""
+            source_label = format_rule_source(v.rule_id, report.drug_class)
+            art_html = f' <span class="muted">· {_esc(source_label)}</span>' if source_label else ""
             parts = [
                 '<article class="violation-card">',
                 (

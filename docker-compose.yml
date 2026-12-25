@@ -37,7 +37,8 @@ services:
         required: false
     environment:
       PHARMA_AD_AUTH_MODE: ${PHARMA_AD_AUTH_MODE:-rbac}
-      DATABASE_URL: ${DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-pharma}:${POSTGRES_PASSWORD:-pharma}@postgres:5432/${POSTGRES_DB:-pharma_compliance}}
+      PHARMA_AD_DATABASE_URL: ""
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:-postgresql+asyncpg://${POSTGRES_USER:-pharma}:${POSTGRES_PASSWORD:-pharma}@postgres:5432/${POSTGRES_DB:-pharma_compliance}}
     volumes:
       - ./case_law/approved_reports:/app/case_law/approved_reports
     healthcheck:

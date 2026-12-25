@@ -16,10 +16,15 @@ from .models import Base
 
 
 def get_database_url() -> str:
-    """Return `DATABASE_URL` from the environment or fail loudly."""
-    url = os.environ.get("DATABASE_URL", "").strip()
+    """Return `PHARMA_AD_DATABASE_URL` or `DATABASE_URL` from the environment or fail loudly."""
+    url = (
+        os.environ.get("PHARMA_AD_DATABASE_URL", "").strip()
+        or os.environ.get("DATABASE_URL", "").strip()
+    )
     if not url:
-        raise RuntimeError("DATABASE_URL environment variable must be set")
+        raise RuntimeError(
+            "PHARMA_AD_DATABASE_URL or DATABASE_URL environment variable must be set"
+        )
     return url
 
 

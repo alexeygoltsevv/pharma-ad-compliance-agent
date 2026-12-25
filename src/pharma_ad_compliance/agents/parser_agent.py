@@ -64,6 +64,7 @@ MAX_ARCHIVE_UNCOMPRESSED_BYTES = int(
 _ARCHIVE_MAX_ENTRIES = 2000
 _ARCHIVE_MAX_COMPRESSION_RATIO = 100
 _ARCHIVE_RATIO_MIN_UNCOMPRESSED_BYTES = 1 * 1024 * 1024
+_ARCHIVE_READ_CHUNK_BYTES = 64 * 1024
 MAX_BATCH_FILES = int(os.environ.get("PHARMA_AD_MAX_BATCH_FILES", "20"))
 MAX_BATCH_TOTAL_BYTES = int(
     os.environ.get("PHARMA_AD_MAX_BATCH_TOTAL_BYTES", str(100 * 1024 * 1024))
@@ -214,36 +215,62 @@ def _check_zip_uncompressed_size(path: Path, kind: str = "Документ") -> 
     try:
         with zipfile.ZipFile(path) as zf:
             infos = zf.infolist()
-    except (zipfile.BadZipFile, OSError, ValueError) as exc:
+            if len(infos) > _ARCHIVE_MAX_ENTRIES:
+                raise ParserInputError(
+                    f"{kind} содержит слишком много файлов ({len(infos)}), "
+                    f"превышает лимит {_ARCHIVE_MAX_ENTRIES}."
+                )
+
+            total_uncompressed = 0
+            total_compressed = 0
+            for info in infos:
+                if info.file_size < 0 or info.compress_size < 0:
+                    raise ParserInputError(f"Некорректные размеры внутри архива {kind}.")
+                total_uncompressed += info.file_size
+                total_compressed += info.compress_size
+                if total_uncompressed > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                    raise ParserInputError(
+                        f"Распакованный размер {kind} превышает лимит "
+                        f"{MAX_ARCHIVE_UNCOMPRESSED_BYTES // (1024 * 1024)} МБ "
+                        f"({total_uncompressed} байт)."
+                    )
+
+            if total_uncompressed > _ARCHIVE_RATIO_MIN_UNCOMPRESSED_BYTES and (
+                total_compressed == 0
+                or total_uncompressed / total_compressed > _ARCHIVE_MAX_COMPRESSION_RATIO
+            ):
+                raise ParserInputError(
+                    f"Подозрительная степень сжатия {kind}: превышает лимит безопасности."
+                )
+
+            # Stream-inflate each entry to catch forged/undersized central-directory file_size.
+            actual_uncompressed = 0
+            for info in infos:
+                if info.is_dir():
+                    continue
+                with zf.open(info, "r") as member:
+                    while True:
+                        chunk = member.read(_ARCHIVE_READ_CHUNK_BYTES)
+                        if not chunk:
+                            break
+                        actual_uncompressed += len(chunk)
+                        if actual_uncompressed > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
+                            raise ParserInputError(
+                                f"Распакованный размер {kind} превышает лимит "
+                                f"{MAX_ARCHIVE_UNCOMPRESSED_BYTES // (1024 * 1024)} МБ "
+                                f"({actual_uncompressed} байт)."
+                            )
+    except ParserInputError:
+        raise
+    except (
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        zlib.error,
+        RuntimeError,
+        OSError,
+        ValueError,
+    ) as exc:
         raise ParserInputError(f"Некорректный архив {kind}: {exc}") from exc
-
-    if len(infos) > _ARCHIVE_MAX_ENTRIES:
-        raise ParserInputError(
-            f"{kind} содержит слишком много файлов ({len(infos)}), "
-            f"превышает лимит {_ARCHIVE_MAX_ENTRIES}."
-        )
-
-    total_uncompressed = 0
-    total_compressed = 0
-    for info in infos:
-        if info.file_size < 0 or info.compress_size < 0:
-            raise ParserInputError(f"Некорректные размеры внутри архива {kind}.")
-        total_uncompressed += info.file_size
-        total_compressed += info.compress_size
-        if total_uncompressed > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
-            raise ParserInputError(
-                f"Распакованный размер {kind} превышает лимит "
-                f"{MAX_ARCHIVE_UNCOMPRESSED_BYTES // (1024 * 1024)} МБ "
-                f"({total_uncompressed} байт)."
-            )
-
-    if total_uncompressed > _ARCHIVE_RATIO_MIN_UNCOMPRESSED_BYTES and (
-        total_compressed == 0
-        or total_uncompressed / total_compressed > _ARCHIVE_MAX_COMPRESSION_RATIO
-    ):
-        raise ParserInputError(
-            f"Подозрительная степень сжатия {kind}: превышает лимит безопасности."
-        )
 
 
 def _check_file_size(path: Path, kind: str) -> None:

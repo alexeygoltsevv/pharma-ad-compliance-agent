@@ -125,6 +125,8 @@ def test_alembic_upgrade_and_downgrade_sqlite(tmp_path: Path, monkeypatch: pytes
         "audit_logs",
     }
     assert expected_tables.issubset(set(inspector.get_table_names()))
+    membership_indexes = {idx["name"] for idx in inspector.get_indexes("memberships")}
+    assert "uq_memberships_user_org_all_brands" in membership_indexes
     engine.dispose()
 
     command.downgrade(cfg, "base")
@@ -147,6 +149,7 @@ def test_alembic_postgres_offline_sql(monkeypatch: pytest.MonkeyPatch, capsys: p
     assert "create extension if not exists pg_trgm" in sql_out
     assert "vector(1024)" in sql_out
     assert "fk_products_active_ohlp_version" in sql_out
+    assert "uq_memberships_user_org_all_brands" in sql_out
 
 
 async def test_product_repo_denies_cross_tenant_read(db_session: AsyncSession) -> None:
@@ -475,3 +478,35 @@ async def test_knowledge_repo_denies_brand_restricted_reviewer_org_wide_entry(
     org_wide = await kb_repo.add_approved(org_reviewer, case_id="legit-org-wide")
     assert org_wide.brand_id is None
     await db_session.commit()
+
+
+async def test_membership_partial_unique_index_blocks_duplicate_org_wide_role(
+    db_session: AsyncSession,
+) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    ids = await _seed_tenants(db_session)
+    # admin_a already has (admin_a, org_a, brand_id=None, role="admin") from _seed_tenants.
+    db_session.add(
+        Membership(user_id=ids["admin_a"], org_id=ids["org_a"], brand_id=None, role="reviewer")
+    )
+    with pytest.raises(IntegrityError):
+        await db_session.flush()
+    await db_session.rollback()
+
+
+def test_get_database_url_prefers_pharma_ad_database_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pharma_ad_compliance.db.session import get_database_url
+
+    monkeypatch.delenv("PHARMA_AD_DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    with pytest.raises(RuntimeError, match="PHARMA_AD_DATABASE_URL"):
+        get_database_url()
+
+    monkeypatch.setenv("DATABASE_URL", "sqlite+aiosqlite:///fallback.db")
+    assert get_database_url() == "sqlite+aiosqlite:///fallback.db"
+
+    monkeypatch.setenv("PHARMA_AD_DATABASE_URL", "sqlite+aiosqlite:///preferred.db")
+    assert get_database_url() == "sqlite+aiosqlite:///preferred.db"

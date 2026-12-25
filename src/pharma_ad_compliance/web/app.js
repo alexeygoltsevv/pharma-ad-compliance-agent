@@ -111,11 +111,14 @@ const STAGE_TO_STEP = {
 
 const ALLOWED_IMAGE_RE = /\.(png|jpe?g|webp|gif)$/i;
 
-function formatRuleSource(ruleId) {
+function formatRuleSource(ruleId, drugClass = null) {
+  // BRAND_STOPWORD is internal MLR policy, not a statutory FZ-38 clause.
+  if (ruleId === "BRAND_STOPWORD") return "редполитика бренда (MLR)";
+  if (ruleId === "ART24_DISCLAIMER_AREA" && drugClass === "BAD") {
+    return "ст. 25 ч. 1.1 (площадь ≥ 10%) ФЗ-38";
+  }
   const ref = RULE_ARTICLE_REFS[ruleId] || "";
   if (!ref) return "";
-  // BRAND_STOPWORD is internal MLR policy, not a statutory FZ-38 clause.
-  if (ruleId === "BRAND_STOPWORD") return ref;
   return `${ref} ФЗ-38`;
 }
 
@@ -403,7 +406,7 @@ function formatPlainTextReport(report, feedback = []) {
     out.push("-".repeat(60));
     sorted.forEach(({ violation: v }, idx) => {
       const ruleLabel = RULE_LABELS[v.rule_id] || v.rule_id;
-      const sourceLabel = formatRuleSource(v.rule_id);
+      const sourceLabel = formatRuleSource(v.rule_id, report?.drug_class);
       out.push(`${idx + 1}. [${v.severity}] ${ruleLabel}`);
       if (sourceLabel) out.push(`   Источник: ${sourceLabel}`);
       if (v.quote) out.push(`   Цитата: «${v.quote}»`);
@@ -951,17 +954,64 @@ function abortInFlightCheck() {
   updateRunButtonState();
 }
 
+function clearSessionWorkspace() {
+  abortInFlightCheck();
+  closeSecondaryDialogs();
+  state.brands = [];
+  state.products = [];
+  state.allProducts = [];
+  state.selectedBrandId = "";
+  state.selectedProductId = "";
+  state.presets = [];
+  state.selectedPresetId = null;
+  state.history = [];
+  state.activeEntryId = null;
+  state.activeEntryObj = null;
+  state.activeDrillEntry = null;
+  state.batchDrillReturnId = null;
+  state.historyBrandFilter = "";
+
+  dom.inputText.value = "";
+  updateCharCount();
+  dom.inputUrl.value = "";
+  clearImageFile(true);
+  clearBatchFiles();
+  clearOfficeFile();
+  dom.waiverNoteInput.value = "";
+  dom.batchWaiverNoteInput.value = "";
+  clearInputError();
+  closeRefineDrawer();
+  closeExportMenu();
+  dom.inputCollapseBtn.hidden = true;
+  setInputCollapsed(false);
+
+  dom.createBrandForm.reset();
+  dom.createProductForm.reset();
+  dom.uploadOhlpForm.reset();
+  dom.stopwordsForm.reset();
+  setCatalogStatus("");
+
+  renderPresets();
+  renderBrandSelectors();
+  renderCatalogLists();
+  renderHistory();
+  dom.resultsView.hidden = true;
+  dom.batchResultsView.hidden = true;
+  dom.emptyState.hidden = false;
+}
+
 function handleUnauthorized(detail = "Сессия истекла. Войдите снова.") {
   if (state.apiAuthMode === "rbac") {
-    abortInFlightCheck();
-    closeSecondaryDialogs();
     setStoredToken("");
     state.currentUser = null;
+    clearSessionWorkspace();
     renderAuthChrome();
     openLoginDialog(detail);
     return;
   }
+  abortInFlightCheck();
   if (dom.catalogDialog?.open) dom.catalogDialog.close();
+  dom.emptyState.hidden = Boolean(getActiveEntry());
   openTokenDialog();
 }
 
@@ -1086,52 +1136,10 @@ async function handleLoginSubmit(event) {
 }
 
 function handleLogout() {
-  abortInFlightCheck();
-  closeSecondaryDialogs();
   setStoredToken("");
   state.currentUser = null;
-  state.brands = [];
-  state.products = [];
-  state.allProducts = [];
-  state.selectedBrandId = "";
-  state.selectedProductId = "";
-  state.presets = [];
-  state.selectedPresetId = null;
-  state.history = [];
-  state.activeEntryId = null;
-  state.activeEntryObj = null;
-  state.activeDrillEntry = null;
-  state.batchDrillReturnId = null;
-  state.historyBrandFilter = "";
-
-  dom.inputText.value = "";
-  updateCharCount();
-  dom.inputUrl.value = "";
-  clearImageFile(true);
-  clearBatchFiles();
-  clearOfficeFile();
-  dom.waiverNoteInput.value = "";
-  dom.batchWaiverNoteInput.value = "";
-  clearInputError();
-  closeRefineDrawer();
-  closeExportMenu();
-  dom.inputCollapseBtn.hidden = true;
-  setInputCollapsed(false);
-
-  dom.createBrandForm.reset();
-  dom.createProductForm.reset();
-  dom.uploadOhlpForm.reset();
-  dom.stopwordsForm.reset();
-  setCatalogStatus("");
-
-  renderPresets();
+  clearSessionWorkspace();
   renderAuthChrome();
-  renderBrandSelectors();
-  renderCatalogLists();
-  renderHistory();
-  dom.resultsView.hidden = true;
-  dom.batchResultsView.hidden = true;
-  dom.emptyState.hidden = false;
   openLoginDialog();
   showToast("Вы вышли из аккаунта.");
 }
@@ -2562,9 +2570,12 @@ function createHistoryEntry(descriptor, checkResult, feedbackList) {
   const report = checkResult.report;
   const counts = countBySeverity(report.violations);
   const iteration = feedbackList.length + 1;
+  const checkRunId = typeof checkResult?.check_run_id === "string" && checkResult.check_run_id.trim()
+    ? checkResult.check_run_id.trim()
+    : null;
   return {
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    checkRunId: null,
+    id: checkRunId ? `srv-${checkRunId}` : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    checkRunId,
     kind: "single",
     createdAt: new Date(),
     request: { ...descriptor },
@@ -2749,7 +2760,7 @@ function renderBatchView(entry) {
   }
 
   clearNode(dom.batchMatrixBody);
-  for (const item of items) {
+  items.forEach((item, itemIndex) => {
     const sizeText = Array.isArray(item.image_size) && item.image_size.length === 2
       ? `${item.image_size[0]}×${item.image_size[1]}`
       : "—";
@@ -2766,7 +2777,7 @@ function renderBatchView(entry) {
           el("td", { text: "—" }),
         ]),
       );
-      continue;
+      return;
     }
 
     const rep = item.report;
@@ -2802,7 +2813,7 @@ function renderBatchView(entry) {
       type: "button",
       className: "secondary-btn ghost-btn--sm",
       text: "Открыть",
-      onClick: () => drillIntoBatchItem(entry, item, sizeText),
+      onClick: () => drillIntoBatchItem(entry, item, sizeText, itemIndex),
     });
 
     dom.batchMatrixBody.appendChild(
@@ -2817,17 +2828,18 @@ function renderBatchView(entry) {
         el("td", null, [openBtn]),
       ]),
     );
-  }
+  });
 
   dom.batchWaiverNoteInput.value = entry.waiverNote || "";
 }
 
-function drillIntoBatchItem(batchEntry, item, sizeText) {
+function drillIntoBatchItem(batchEntry, item, sizeText, itemIndex = null) {
   const rep = item.report;
-  const drillId = `drill-${batchEntry.id}-${item.filename}`;
+  const drillId = `drill-${batchEntry.id}-${itemIndex !== null ? itemIndex : item.filename}`;
   const drillEntry = {
     id: drillId,
-    checkRunId: null,
+    checkRunId: batchEntry.checkRunId || null,
+    batchItemIndex: typeof itemIndex === "number" ? itemIndex : null,
     kind: "single",
     isBatchItem: true,
     batchItemLabel: `${item.filename} (${sizeText})`,
@@ -3133,7 +3145,10 @@ function jumpToViolationRow(origIndex) {
   row.classList.add("row-flash");
 }
 
-function buildViolationsTable(violations, { includeIntent = false, includePrecedents = false } = {}) {
+function buildViolationsTable(
+  violations,
+  { includeIntent = false, includePrecedents = false, drugClass = null } = {},
+) {
   const sorted = sortedViolationsWithIndex(violations);
   const colgroup = el("colgroup", null, [
     el("col", { className: "col-src" }),
@@ -3152,7 +3167,7 @@ function buildViolationsTable(violations, { includeIntent = false, includePreced
   for (const { violation: v, origIndex } of sorted) {
     const sevMeta = SEVERITY_META[v.severity] || { label: v.severity, badgeClass: "badge--neutral" };
     const ruleLabel = RULE_LABELS[v.rule_id] || v.rule_id;
-    const sourceLabel = formatRuleSource(v.rule_id);
+    const sourceLabel = formatRuleSource(v.rule_id, drugClass);
 
     const commentChildren = [
       el("div", { className: "cmt-head" }, [
@@ -3278,7 +3293,11 @@ function renderLegalPersona(entry) {
   ]);
   if (Array.isArray(report.violations) && report.violations.length > 0) {
     tableCard.appendChild(
-      buildViolationsTable(report.violations, { includeIntent: false, includePrecedents: true }),
+      buildViolationsTable(report.violations, {
+        includeIntent: false,
+        includePrecedents: true,
+        drugClass: report.drug_class,
+      }),
     );
   } else {
     tableCard.appendChild(
@@ -3295,7 +3314,7 @@ function renderLegalPersona(entry) {
     const groups = el("div", { className: "precedent-groups" });
     for (const v of withPrecedents) {
       const ruleLabel = RULE_LABELS[v.rule_id] || v.rule_id;
-      const artRef = RULE_ARTICLE_REFS[v.rule_id] || "";
+      const artRef = formatRuleSource(v.rule_id, report.drug_class);
       const cardsGrid = el("div", { className: "prec-cards" });
       for (const ref of v.precedents) {
         cardsGrid.appendChild(buildPrecedentCard(ref));
@@ -3649,7 +3668,11 @@ function renderMarketerPersona(entry) {
   ]);
   if (Array.isArray(report.violations) && report.violations.length > 0) {
     tableCard.appendChild(
-      buildViolationsTable(report.violations, { includeIntent: true, includePrecedents: false }),
+      buildViolationsTable(report.violations, {
+        includeIntent: true,
+        includePrecedents: false,
+        drugClass: report.drug_class,
+      }),
     );
   } else {
     tableCard.appendChild(el("p", { className: "muted", text: "Нарушений не найдено — можно готовить к запуску." }));
@@ -3689,7 +3712,7 @@ function renderMarketerPersona(entry) {
     for (const v of report.violations) {
       if (seen.has(v.rule_id)) continue;
       seen.add(v.rule_id);
-      const srcLabel = formatRuleSource(v.rule_id);
+      const srcLabel = formatRuleSource(v.rule_id, report.drug_class);
       list.appendChild(
         el("li", null, [
           el("strong", { text: RULE_LABELS[v.rule_id] || v.rule_id }),
@@ -3828,6 +3851,9 @@ async function downloadPassport(entry, format = "pdf", waiverNote = "") {
   }
   if (entry.checkRunId) {
     body.check_run_id = entry.checkRunId;
+    if (typeof entry.batchItemIndex === "number") {
+      body.batch_item_index = entry.batchItemIndex;
+    }
   } else {
     body.report = targetReport;
     if (state.currentUser?.org_name) body.org_name = state.currentUser.org_name;
@@ -3859,6 +3885,13 @@ async function downloadPassport(entry, format = "pdf", waiverNote = "") {
     }
 
     const blob = await resp.blob();
+    if (cleanedWaiver) {
+      entry.waiverNote = cleanedWaiver;
+      if (entry.isBatchItem && state.batchDrillReturnId) {
+        const parent = state.history.find((item) => item.id === state.batchDrillReturnId);
+        if (parent) parent.waiverNote = cleanedWaiver;
+      }
+    }
     const disp = resp.headers.get("Content-Disposition") || "";
     const match = disp.match(/filename="([^"]+)"/i);
     const filename = match ? match[1] : `passport.${format}`;

@@ -10,6 +10,7 @@ from html import escape
 from pharma_ad_compliance.schemas import (
     CaseRef,
     ComplianceReport,
+    DrugClass,
     RewriteScore,
     RuleId,
     Severity,
@@ -163,6 +164,27 @@ def sort_violations_by_priority(report: ComplianceReport) -> list[Violation]:
     return sorted(report.violations, key=lambda v: v.severity.rank)
 
 
+def format_rule_source(
+    rule_id: RuleId | str,
+    drug_class: DrugClass | str | None = None,
+) -> str:
+    """Format the statutory or internal policy source label for a violation rule."""
+    rule_key = rule_id.value if isinstance(rule_id, RuleId) else str(rule_id)
+    drug_key = (
+        drug_class.value
+        if isinstance(drug_class, DrugClass)
+        else (str(drug_class) if drug_class is not None else "")
+    )
+    if rule_key == RuleId.BRAND_STOPWORD.value:
+        return "редполитика бренда (MLR)"
+    if rule_key == RuleId.ART24_DISCLAIMER_AREA.value and drug_key == DrugClass.BAD.value:
+        return "ст. 25 ч. 1.1 (площадь ≥ 10%) ФЗ-38"
+    article_ref = RULE_ARTICLE_REFS.get(rule_key, "")
+    if not article_ref:
+        return ""
+    return f"{article_ref} ФЗ-38"
+
+
 def format_table_rows(
     report: ComplianceReport,
     *,
@@ -177,13 +199,8 @@ def format_table_rows(
     """
     rows: list[dict[str, str]] = []
     for v in sort_violations_by_priority(report):
-        article_ref = RULE_ARTICLE_REFS.get(v.rule_id.value, "")
-        if article_ref and v.rule_id != RuleId.BRAND_STOPWORD:
-            source_line = f"📖 {article_ref} ФЗ-38"
-        elif article_ref:
-            source_line = f"📖 {article_ref}"
-        else:
-            source_line = ""
+        source_label = format_rule_source(v.rule_id, report.drug_class)
+        source_line = f"📖 {source_label}" if source_label else ""
         comment_parts = [
             f"{SEVERITY_BADGE[v.severity]} {RULE_LABELS.get(v.rule_id.value, v.rule_id.value)}",
             source_line,

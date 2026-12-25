@@ -311,3 +311,42 @@ def test_render_passport_incomplete_batch_report_warns_instead_of_compliant() ->
     assert "СООТВЕТСТВУЕТ" not in extracted
     assert "ПРОВЕРКА НЕПОЛНАЯ" in extracted
     assert "ohlp_matcher" in extracted
+
+
+def test_render_passport_cites_art25_for_bad_disclaimer_and_no_fz38_for_stopword() -> None:
+    meta = _meta(waiver_note=None)
+    report = ComplianceReport(
+        creative_id="bad-1",
+        source_kind="image",
+        drug_class=DrugClass.BAD,
+        extracted_text="БАД чудо-средство.",
+        violations=[
+            Violation(
+                rule_id=RuleId.BRAND_STOPWORD,
+                severity=Severity.WARNING,
+                quote="чудо-средство",
+                explanation="Внутренний стоп-лист бренда.",
+            ),
+            Violation(
+                rule_id=RuleId.ART24_DISCLAIMER_AREA,
+                severity=Severity.CRITICAL,
+                quote="БАД. Не является лекарственным средством.",
+                explanation="Площадь предупреждения недостаточна.",
+            ),
+        ],
+    )
+    html = render_passport_html(report, meta)
+    assert "редполитика бренда (MLR) ФЗ-38" not in html
+    assert "редполитика бренда (MLR)" in html
+    assert "ст. 25 ч. 1.1 (площадь ≥ 10%) ФЗ-38" in html
+    assert "ст. 24 ч. 7 (площадь ≥ 5%)" not in html
+
+    pdf_bytes = render_passport_pdf(report, meta)
+    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        extracted = "\n".join(page.get_text("text") for page in doc)
+    finally:
+        doc.close()
+    assert "ст. 25 ч. 1.1" in extracted
+    assert "10%" in extracted
+    assert "редполитика бренда (MLR) ФЗ-38" not in extracted

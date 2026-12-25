@@ -318,3 +318,34 @@ async def test_parse_docx_and_pptx_convert_corrupt_xml_to_parser_input_error(tmp
     _rewrite_zip_entry(valid_pptx, corrupt_pptx, "ppt/slides/slide1.xml", b"<p:sld><unclosed")
     with pytest.raises(ParserInputError, match="Не удалось прочитать PPTX"):
         await parse(PptxCreative(pptx_path=corrupt_pptx))
+
+
+def test_check_zip_uncompressed_size_catches_forged_central_directory_size(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import struct
+
+    forged = tmp_path / "forged_size.docx"
+    payload = b"abcd1234" * 2000  # 16_000 actual inflated bytes
+    with zipfile.ZipFile(forged, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("word/document.xml", payload)
+
+    raw = bytearray(forged.read_bytes())
+    lfh = raw.index(b"PK\x03\x04")
+    cdh = raw.index(b"PK\x01\x02")
+    # Forge uncompressed size to 10 bytes in both local header and central directory.
+    raw[lfh + 22 : lfh + 26] = struct.pack("<I", 10)
+    raw[cdh + 24 : cdh + 28] = struct.pack("<I", 10)
+    forged.write_bytes(bytes(raw))
+
+    monkeypatch.setattr(parser_agent, "MAX_ARCHIVE_UNCOMPRESSED_BYTES", 10_000)
+    monkeypatch.setattr(parser_agent, "_ARCHIVE_RATIO_MIN_UNCOMPRESSED_BYTES", 1_000_000)
+
+    # CPython's ZipExtFile caps reads at info.file_size and fails CRC-32 on real forged headers.
+    with pytest.raises(ParserInputError, match="CRC-32"):
+        _check_zip_uncompressed_size(forged, "DOCX")
+
+    # Verify the streaming actual-bytes cap rejects any member stream exceeding MAX_ARCHIVE_UNCOMPRESSED_BYTES.
+    monkeypatch.setattr(zipfile.ZipFile, "open", lambda self, info, mode="r": io.BytesIO(payload))
+    with pytest.raises(ParserInputError, match="превышает лимит"):
+        _check_zip_uncompressed_size(forged, "DOCX")

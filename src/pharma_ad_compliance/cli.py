@@ -234,9 +234,6 @@ def _slugify_org(name: str) -> str:
 def _resolve_database_url(database_url: str | None) -> str:
     if database_url is not None and database_url.strip():
         return database_url.strip()
-    alt_url = os.environ.get("PHARMA_AD_DATABASE_URL", "").strip()
-    if alt_url:
-        return alt_url
     return get_database_url()
 
 

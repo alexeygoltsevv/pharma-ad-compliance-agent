@@ -9,7 +9,7 @@ import os
 import re
 import secrets
 from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from functools import lru_cache
@@ -35,8 +35,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.formparsers import MultiPartException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from . import __version__, storage
@@ -56,6 +58,7 @@ from .auth import (
     verify_password,
 )
 from .db.models import (
+    EMBEDDING_DIM,
     Brand,
     CheckRun,
     KnowledgeEntry,
@@ -237,6 +240,7 @@ class PassportRequest(BaseModel):
 
     report: ComplianceReport | BatchComplianceReport | None = None
     check_run_id: UUID | None = None
+    batch_item_index: int | None = Field(default=None, ge=0)
     format: PassportFormat = "pdf"
     waiver_note: str | None = Field(default=None, max_length=4000)
     org_name: str | None = Field(default=None, max_length=255)
@@ -299,6 +303,12 @@ class _PreparedProductContext:
     brand_id: UUID | None
     product_id: UUID | None
     ohlp_version_id: UUID | None
+
+
+@dataclass(frozen=True)
+class _StreamCheckOutcome:
+    result: CheckResult
+    check_run_id: str | None = None
 
 
 class _RequestBodyTooLargeError(Exception):
@@ -912,7 +922,7 @@ def _format_sse(event: str, data: str) -> str:
 
 
 async def _iter_sse_events(
-    run_check: Callable[[ProgressCallback], Awaitable[CheckResult]],
+    run_check: Callable[[ProgressCallback], Awaitable[CheckResult | _StreamCheckOutcome]],
     *,
     heartbeat_s: float = _SSE_HEARTBEAT_SECONDS,
 ) -> AsyncIterator[str]:
@@ -943,7 +953,13 @@ async def _iter_sse_events(
             if kind == "progress":
                 yield _format_sse("progress", payload.model_dump_json())
             elif kind == "result":
-                yield _format_sse("result", payload.model_dump_json())
+                if isinstance(payload, _StreamCheckOutcome):
+                    data_dict = payload.result.model_dump(mode="json")
+                    if payload.check_run_id is not None:
+                        data_dict["check_run_id"] = payload.check_run_id
+                    yield _format_sse("result", json.dumps(data_dict, ensure_ascii=False))
+                else:
+                    yield _format_sse("result", payload.model_dump_json())
                 break
             elif kind == "error":
                 yield _format_sse("error", json.dumps(payload, ensure_ascii=False))
@@ -1123,6 +1139,16 @@ async def _compute_embeddings_best_effort(
             len(texts),
         )
         return [None] * len(texts)
+    for idx, vec in enumerate(vectors):
+        if len(vec) != EMBEDDING_DIM:
+            logger.warning(
+                "%s embedding dimension mismatch at index %d (%d != %d) — storing without embeddings",
+                purpose,
+                idx,
+                len(vec),
+                EMBEDDING_DIM,
+            )
+            return [None] * len(texts)
     return [list(vec) for vec in vectors]
 
 
@@ -1258,15 +1284,24 @@ def create_app(
     svc = service if service is not None else ComplianceService()
     resolved_auth_mode = _resolve_auth_mode(auth_mode, session_factory)
     active_embed_fn: EmbedFn = embed_texts if embed_fn is None else embed_fn
+    lazy_engine: AsyncEngine | None = None
     lazy_factory: async_sessionmaker[AsyncSession] | None = session_factory
 
     def _get_session_factory() -> async_sessionmaker[AsyncSession]:
-        nonlocal lazy_factory
+        nonlocal lazy_engine, lazy_factory
         if lazy_factory is None:
-            db_url = os.environ.get("PHARMA_AD_DATABASE_URL", "").strip() or get_database_url()
-            engine = create_db_engine(db_url)
-            lazy_factory = create_session_factory(engine)
+            db_url = get_database_url()
+            lazy_engine = create_db_engine(db_url)
+            lazy_factory = create_session_factory(lazy_engine)
         return lazy_factory
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            if lazy_engine is not None:
+                await lazy_engine.dispose()
 
     def _ensure_rbac_mode() -> None:
         if resolved_auth_mode != "rbac":
@@ -1372,6 +1407,7 @@ def create_app(
     application = FastAPI(
         title="Pharma Ad Compliance API",
         version=__version__,
+        lifespan=lifespan,
     )
     application.add_middleware(_ApiGuardMiddleware, auth_mode=resolved_auth_mode)
 
@@ -1631,107 +1667,103 @@ def create_app(
         activate: bool = Form(default=True),
         ctx: _AuthContext = Depends(_require_rbac_context),
     ) -> OhlpUploadResponse:
-        if not _has_any_min_role(ctx, "reviewer"):
-            if file is not None:
-                await file.close()
-            raise HTTPException(
-                status_code=403,
-                detail="Недостаточно прав: требуется роль 'reviewer' или выше.",
-            )
-        cleaned_label = version_label.strip()
-        if not cleaned_label:
-            if file is not None:
-                await file.close()
-            raise HTTPException(status_code=400, detail="Укажите метку версии ОХЛП.")
-        parsed_date: date | None = None
-        if effective_date and effective_date.strip():
-            try:
-                parsed_date = date.fromisoformat(effective_date.strip())
-            except ValueError as exc:
-                if file is not None:
-                    await file.close()
-                raise HTTPException(
-                    status_code=400,
-                    detail="effective_date должна быть в формате YYYY-MM-DD.",
-                ) from exc
-
-        async with _get_session_factory()() as session:
-            existing = await ProductRepository(session).get(ctx.scope, product_id)
-            if existing is None:
-                if file is not None:
-                    await file.close()
-                raise HTTPException(status_code=404, detail="Препарат не найден.")
-            reviewer_scope = _scope_for_min_role(ctx, "reviewer", brand_id=existing.brand_id)
-
         try:
-            raw_text, source_filename = await _extract_ohlp_text(inline_text=text, file=file)
-        except Exception as exc:  # noqa: BLE001 — mapped via _map_exception
-            status_code, detail = _map_exception(exc)
-            raise HTTPException(status_code=status_code, detail=detail) from exc
+            if not _has_any_min_role(ctx, "reviewer"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Недостаточно прав: требуется роль 'reviewer' или выше.",
+                )
+            cleaned_label = version_label.strip()
+            if not cleaned_label:
+                raise HTTPException(status_code=400, detail="Укажите метку версии ОХЛП.")
+            parsed_date: date | None = None
+            if effective_date and effective_date.strip():
+                try:
+                    parsed_date = date.fromisoformat(effective_date.strip())
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="effective_date должна быть в формате YYYY-MM-DD.",
+                    ) from exc
 
-        sections = parse_ohlp_sections(raw_text)
-        if not sections:
-            raise HTTPException(
-                status_code=400,
-                detail="Не удалось извлечь текст разделов ОХЛП.",
-            )
+            async with _get_session_factory()() as session:
+                existing = await ProductRepository(session).get(ctx.scope, product_id)
+                if existing is None:
+                    raise HTTPException(status_code=404, detail="Препарат не найден.")
+                reviewer_scope = _scope_for_min_role(ctx, "reviewer", brand_id=existing.brand_id)
 
-        embed_inputs = [f"{sec.code} {sec.title}\n{sec.content}".strip() for sec in sections]
-        embeddings = await _compute_embeddings_best_effort(
-            active_embed_fn, embed_inputs, purpose="OHLP upload"
-        )
-        chunk_rows = [
-            OhlpChunkData(
-                section_code=sec.code,
-                section_title=sec.title,
-                content=sec.content,
-                embedding=emb,
-            )
-            for sec, emb in zip(sections, embeddings, strict=True)
-        ]
-
-        async with _get_session_factory()() as session:
             try:
-                version = await ProductRepository(session).create_ohlp_version(
-                    reviewer_scope,
-                    product_id,
-                    version_label=cleaned_label,
-                    raw_text=raw_text,
-                    effective_date=parsed_date,
-                    source_filename=source_filename,
-                    chunks=chunk_rows,
-                    activate=activate,
-                )
-                embeddings_computed = any(emb is not None for emb in embeddings)
-                await AuditRepository(session).record(
-                    reviewer_scope,
-                    action="ohlp.upload",
-                    resource_type="ohlp_version",
-                    resource_id=str(version.id),
-                    details={
-                        "product_id": str(product_id),
-                        "version_label": version.version_label,
-                        "chunks_count": len(chunk_rows),
-                        "embeddings_computed": embeddings_computed,
-                    },
-                )
-                await session.commit()
+                raw_text, source_filename = await _extract_ohlp_text(inline_text=text, file=file)
             except Exception as exc:  # noqa: BLE001 — mapped via _map_exception
-                await session.rollback()
                 status_code, detail = _map_exception(exc)
                 raise HTTPException(status_code=status_code, detail=detail) from exc
 
-        return OhlpUploadResponse(
-            id=version.id,
-            product_id=product_id,
-            version_label=version.version_label,
-            effective_date=version.effective_date,
-            source_filename=version.source_filename,
-            chunks_count=len(chunk_rows),
-            embeddings_computed=embeddings_computed,
-            sections=sorted({sec.code for sec in sections}),
-            activated=activate,
-        )
+            sections = parse_ohlp_sections(raw_text)
+            if not sections:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Не удалось извлечь текст разделов ОХЛП.",
+                )
+
+            embed_inputs = [f"{sec.code} {sec.title}\n{sec.content}".strip() for sec in sections]
+            embeddings = await _compute_embeddings_best_effort(
+                active_embed_fn, embed_inputs, purpose="OHLP upload"
+            )
+            chunk_rows = [
+                OhlpChunkData(
+                    section_code=sec.code,
+                    section_title=sec.title,
+                    content=sec.content,
+                    embedding=emb,
+                )
+                for sec, emb in zip(sections, embeddings, strict=True)
+            ]
+
+            async with _get_session_factory()() as session:
+                try:
+                    version = await ProductRepository(session).create_ohlp_version(
+                        reviewer_scope,
+                        product_id,
+                        version_label=cleaned_label,
+                        raw_text=raw_text,
+                        effective_date=parsed_date,
+                        source_filename=source_filename,
+                        chunks=chunk_rows,
+                        activate=activate,
+                    )
+                    embeddings_computed = any(emb is not None for emb in embeddings)
+                    await AuditRepository(session).record(
+                        reviewer_scope,
+                        action="ohlp.upload",
+                        resource_type="ohlp_version",
+                        resource_id=str(version.id),
+                        details={
+                            "product_id": str(product_id),
+                            "version_label": version.version_label,
+                            "chunks_count": len(chunk_rows),
+                            "embeddings_computed": embeddings_computed,
+                        },
+                    )
+                    await session.commit()
+                except Exception as exc:  # noqa: BLE001 — mapped via _map_exception
+                    await session.rollback()
+                    status_code, detail = _map_exception(exc)
+                    raise HTTPException(status_code=status_code, detail=detail) from exc
+
+            return OhlpUploadResponse(
+                id=version.id,
+                product_id=product_id,
+                version_label=version.version_label,
+                effective_date=version.effective_date,
+                source_filename=version.source_filename,
+                chunks_count=len(chunk_rows),
+                embeddings_computed=embeddings_computed,
+                sections=sorted({sec.code for sec in sections}),
+                activated=activate,
+            )
+        finally:
+            if file is not None:
+                await file.close()
 
     @application.get(
         "/api/v1/presets",
@@ -1858,7 +1890,7 @@ def create_app(
                     prep_session, auth_ctx.scope, params.product_id
                 )
 
-        async def _run_stream(cb: ProgressCallback) -> CheckResult:
+        async def _run_stream(cb: ProgressCallback) -> CheckResult | _StreamCheckOutcome:
             if auth_ctx is not None and prepared is not None:
                 retriever = cast(
                     HybridRetriever,
@@ -1873,7 +1905,7 @@ def create_app(
                     tenant_scope=auth_ctx.scope,
                 )
                 critical_count = len(result.report.by_severity(Severity.CRITICAL))
-                await _persist_check_run(
+                saved_run = await _persist_check_run(
                     auth_ctx,
                     prepared,
                     source_kind=params.mode,
@@ -1889,7 +1921,7 @@ def create_app(
                         "critical_count": critical_count,
                     },
                 )
-                return result
+                return _StreamCheckOutcome(result=result, check_run_id=str(saved_run.id))
             return await _dispatch_check(svc, params, on_progress=cb)
 
         return StreamingResponse(
@@ -1912,13 +1944,31 @@ def create_app(
         else:
             _require_bearer_token(request.headers.get("authorization"))
 
-        form = await request.form()
-        uploads = [
-            item
-            for item in (*form.getlist("files[]"), *form.getlist("files"))
-            if isinstance(item, StarletteUploadFile)
-        ]
         try:
+            form = await request.form(
+                max_files=parser_agent.MAX_BATCH_FILES,
+                max_fields=parser_agent.MAX_BATCH_FILES + 16,
+            )
+        except (MultiPartException, StarletteHTTPException) as exc:
+            raw_detail = exc.detail if isinstance(exc, StarletteHTTPException) else str(exc)
+            msg = str(raw_detail).lower()
+            if "too many" in msg or "exceeded maximum" in msg:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Превышены лимиты multipart-запроса: {raw_detail}",
+                ) from exc
+            if isinstance(exc, StarletteHTTPException):
+                raise
+            raise HTTPException(
+                status_code=400,
+                detail=f"Некорректный multipart-запрос: {raw_detail}",
+            ) from exc
+        try:
+            uploads = [
+                item
+                for item in (*form.getlist("files[]"), *form.getlist("files"))
+                if isinstance(item, StarletteUploadFile)
+            ]
             if not uploads:
                 raise HTTPException(status_code=400, detail="Пакет изображений пуст.")
             if len(uploads) > parser_agent.MAX_BATCH_FILES:
@@ -1981,8 +2031,7 @@ def create_app(
                 safe_name = Path(upload.filename or f"banner-{idx}.png").name
                 items.append((safe_name, data))
         finally:
-            for upload in uploads:
-                await upload.close()
+            await form.close()
 
         try:
             # Do not pass a single AsyncSession-backed HybridRetriever into concurrent batch tasks;
@@ -2153,6 +2202,11 @@ def create_app(
         auth_ctx: _AuthContext | None = None
         if resolved_auth_mode == "rbac":
             auth_ctx = await _resolve_auth_context(request)
+            if payload.check_run_id is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="В режиме RBAC требуется check_run_id для формирования паспорта пре-чека.",
+                )
         else:
             _require_bearer_token(request.headers.get("authorization"))
 
@@ -2163,6 +2217,11 @@ def create_app(
         ohlp_version = payload.ohlp_version
         creative_sha256 = payload.creative_sha256
         waiver_note = payload.waiver_note
+        cleaned_payload_waiver = (
+            payload.waiver_note.strip()
+            if payload.waiver_note is not None and payload.waiver_note.strip()
+            else None
+        )
         authoritative_passport_id: str | None = None
 
         if payload.check_run_id is not None:
@@ -2179,6 +2238,24 @@ def create_app(
                     target_report = BatchComplianceReport.model_validate(run.report_json)
                 else:
                     target_report = ComplianceReport.model_validate(run.report_json)
+                if payload.batch_item_index is not None:
+                    if not isinstance(target_report, BatchComplianceReport):
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Параметр batch_item_index допустим только для пакетной проверки.",
+                        )
+                    if payload.batch_item_index >= len(target_report.items):
+                        raise HTTPException(
+                            status_code=404,
+                            detail="Выбранный элемент пакета не найден.",
+                        )
+                    batch_item = target_report.items[payload.batch_item_index]
+                    if batch_item.report is None:
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Для выбранного элемента пакета отсутствует отчёт о проверке.",
+                        )
+                    target_report = batch_item.report
                 # Populate authoritative stamps strictly from DB; ignore spoofed client metadata.
                 org_name = auth_ctx.org_name
                 creative_sha256 = run.creative_sha256
@@ -2188,7 +2265,11 @@ def create_app(
                 authoritative_passport_id = (
                     f"PP-{run.created_at:%Y%m%d}-{str(run.id).split('-', 1)[0].upper()}"
                 )
-                waiver_note = payload.waiver_note if payload.waiver_note is not None else run.waiver_note
+                waiver_note = (
+                    cleaned_payload_waiver
+                    if cleaned_payload_waiver is not None
+                    else run.waiver_note
+                )
                 if run.brand_id is not None:
                     brand = await BrandRepository(session).get(auth_ctx.scope, run.brand_id)
                     if brand is not None:
@@ -2259,15 +2340,29 @@ def create_app(
 
         if auth_ctx is not None:
             async with _get_session_factory()() as session:
+                if payload.check_run_id is not None and cleaned_payload_waiver is not None:
+                    run_to_update = await CheckRunRepository(session).get(
+                        auth_ctx.scope, payload.check_run_id
+                    )
+                    if run_to_update is not None:
+                        run_to_update.waiver_note = cleaned_payload_waiver
+                audit_details: dict[str, Any] = {
+                    "format": payload.format,
+                    "has_waiver": bool(meta.waiver_note),
+                }
+                if payload.batch_item_index is not None:
+                    audit_details["batch_item_index"] = payload.batch_item_index
+                if meta.waiver_note:
+                    audit_details["waiver_note"] = meta.waiver_note
+                    audit_details["waiver_sha256"] = _sha256_hex(
+                        meta.waiver_note.encode("utf-8")
+                    )
                 await AuditRepository(session).record(
                     auth_ctx.scope,
                     action="passport.export",
                     resource_type="check_run" if payload.check_run_id else "passport",
                     resource_id=str(payload.check_run_id or resolved_passport_id),
-                    details={
-                        "format": payload.format,
-                        "has_waiver": bool(meta.waiver_note),
-                    },
+                    details=audit_details,
                 )
                 await session.commit()
 

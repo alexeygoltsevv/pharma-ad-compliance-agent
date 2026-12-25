@@ -253,6 +253,14 @@ class Membership(Base):
         sa.UniqueConstraint(
             "user_id", "org_id", "brand_id", name="uq_memberships_user_org_brand"
         ),
+        sa.Index(
+            "uq_memberships_user_org_all_brands",
+            "user_id",
+            "org_id",
+            unique=True,
+            sqlite_where=sa.text("brand_id IS NULL"),
+            postgresql_where=sa.text("brand_id IS NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(

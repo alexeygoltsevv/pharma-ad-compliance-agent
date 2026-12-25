@@ -970,14 +970,26 @@ def test_web_ui_assets_serve_matching_mime_types() -> None:
     # Logout & 401 clean up in-flight checks, open dialogs, drafts, presets, and catalog forms
     assert "function abortInFlightCheck(" in js_no_comments
     assert "function closeSecondaryDialogs(" in js_no_comments
-    unauth_match = re.search(r"function handleUnauthorized\([^)]*\)\s*\{(.*?)\n\}", js_no_comments, re.DOTALL)
+    assert "function clearSessionWorkspace(" in js_no_comments
+    assert "check_run_id" in js_no_comments
+    assert "batch_item_index" in js_no_comments
+    assert "ст. 25 ч. 1.1" in js_no_comments
+    clear_match = re.search(
+        r"function clearSessionWorkspace\(\)\s*\{(.*?)\n\}", js_no_comments, re.DOTALL
+    )
+    unauth_match = re.search(
+        r"function handleUnauthorized\([^)]*\)\s*\{(.*?)\n\}", js_no_comments, re.DOTALL
+    )
     logout_match = re.search(r"function handleLogout\(\)\s*\{(.*?)\n\}", js_no_comments, re.DOTALL)
+    assert clear_match is not None
     assert unauth_match is not None
     assert logout_match is not None
+    clear_body = clear_match.group(1)
     unauth_body = unauth_match.group(1)
     logout_body = logout_match.group(1)
+    assert "clearSessionWorkspace()" in unauth_body
     assert "abortInFlightCheck()" in unauth_body
-    assert "closeSecondaryDialogs()" in unauth_body
+    assert "clearSessionWorkspace()" in logout_body
     for snippet in (
         "abortInFlightCheck()",
         "closeSecondaryDialogs()",
@@ -993,7 +1005,10 @@ def test_web_ui_assets_serve_matching_mime_types() -> None:
         "dom.stopwordsForm.reset()",
         "setCatalogStatus(\"\")",
         "renderBrandSelectors()",
+        "dom.resultsView.hidden = true",
+        "dom.batchResultsView.hidden = true",
+        "dom.emptyState.hidden = false",
     ):
-        assert snippet in logout_body, snippet
+        assert snippet in clear_body, snippet
 
 
