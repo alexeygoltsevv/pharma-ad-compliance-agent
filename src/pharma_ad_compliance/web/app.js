@@ -614,9 +614,22 @@ function toggleTheme() {
 
 // ─── DOM References ─────────────────────────────────────────────────────────
 const dom = {
+  homeLogoBtn: document.getElementById("home-logo-btn"),
   sidebar: document.getElementById("sidebar"),
   sidebarToggle: document.getElementById("sidebar-toggle"),
+  sidebarCloseBtn: document.getElementById("sidebar-close-btn"),
   sidebarBackdrop: document.getElementById("sidebar-backdrop"),
+  refOpenBtn: document.getElementById("ref-open-btn"),
+  refDialog: document.getElementById("ref-dialog"),
+  refCloseBtn: document.getElementById("ref-close-btn"),
+  systemInfoBtn: document.getElementById("system-info-btn"),
+  systemPopover: document.getElementById("system-popover"),
+  serpBar: document.getElementById("serp-bar"),
+  serpQueryKind: document.getElementById("serp-query-kind"),
+  serpQueryText: document.getElementById("serp-query-text"),
+  newCheckBtn: document.getElementById("new-check-btn"),
+  inputSection: document.getElementById("input-section"),
+  searchFrame: document.getElementById("search-frame"),
   healthDot: document.getElementById("health-dot"),
   healthLabel: document.getElementById("health-label"),
   kbCount: document.getElementById("kb-count"),
@@ -631,6 +644,7 @@ const dom = {
   themeToggle: document.getElementById("theme-toggle"),
   tokenBtn: document.getElementById("token-btn"),
   userPill: document.getElementById("user-pill"),
+  userAvatar: document.getElementById("user-avatar"),
   userDisplayName: document.getElementById("user-display-name"),
   roleBadge: document.getElementById("role-badge"),
   logoutBtn: document.getElementById("logout-btn"),
@@ -767,6 +781,7 @@ const dom = {
   batchIncompleteText: document.getElementById("batch-incomplete-text"),
   batchMatrixBody: document.getElementById("batch-matrix-body"),
   batchWaiverNoteInput: document.getElementById("batch-waiver-note-input"),
+  batchQuickPdfBtn: document.getElementById("batch-quick-pdf-btn"),
   batchPassportPdfBtn: document.getElementById("batch-passport-pdf-btn"),
   batchPassportHtmlBtn: document.getElementById("batch-passport-html-btn"),
 
@@ -779,6 +794,7 @@ const dom = {
   verdictTitle: document.getElementById("verdict-title"),
   verdictDesc: document.getElementById("verdict-desc"),
   verdictMeta: document.getElementById("verdict-meta"),
+  quickPassportBtn: document.getElementById("quick-passport-btn"),
   singleKpiGrid: document.getElementById("single-kpi-grid"),
   kpiDrugClass: document.getElementById("kpi-drug-class"),
   kpiSourceKind: document.getElementById("kpi-source-kind"),
@@ -800,10 +816,12 @@ const dom = {
   annotatedBody: document.getElementById("annotated-body"),
   annotatedMetaNote: document.getElementById("annotated-meta-note"),
   annotatedText: document.getElementById("annotated-text"),
-  annotatedPinBtn: document.getElementById("annotated-pin-btn"),
 
   personaLegalBtn: document.getElementById("persona-legal-btn"),
   personaMarketerBtn: document.getElementById("persona-marketer-btn"),
+  personaLegalCount: document.getElementById("persona-legal-count"),
+  personaMarketerCount: document.getElementById("persona-marketer-count"),
+  serpQuickMetrics: document.getElementById("serp-quick-metrics"),
   personaLegalPanel: document.getElementById("persona-legal-panel"),
   personaMarketerPanel: document.getElementById("persona-marketer-panel"),
 
@@ -889,16 +907,78 @@ function clearInputError() {
   dom.errorTokenBtn.hidden = true;
 }
 
-// ─── Reference Sidebar & Health / Presets ───────────────────────────────────
+// ─── Reference Dialog & Health / Presets ────────────────────────────────────
 function populateArt24Reference() {
   clearNode(dom.art24RefList);
   for (const [ruleId, label] of Object.entries(RULE_LABELS)) {
+    const artText = ruleId === "ART24_DISCLAIMER_AREA"
+      ? "ст. 24 ч. 7 (≥ 5% ЛС) / ст. 25 ч. 1.1 (≥ 10% БАД) ФЗ-38"
+      : formatRuleSource(ruleId);
     const li = el("li", null, [
       el("span", { className: "ref-rule-title", text: label }),
-      el("span", { className: "ref-rule-art", text: formatRuleSource(ruleId) }),
+      el("span", { className: "ref-rule-art", text: artText }),
     ]);
     dom.art24RefList.appendChild(li);
   }
+}
+
+function setAppView(view) {
+  const mode = view === "results" ? "results" : "home";
+  document.body.setAttribute("data-view", mode);
+  dom.serpBar.hidden = mode !== "results";
+  dom.inputSection.classList.toggle("is-collapsed", mode === "results" && state.inputCollapsed);
+}
+
+function updateSerpHeaderSummary(entry) {
+  if (!entry) {
+    dom.serpQueryKind.textContent = "Текст";
+    dom.serpQueryText.textContent = "Изменить запрос…";
+    return;
+  }
+  const srcKind = entry.sourceKind || entry.result?.report?.source_kind || entry.request?.mode || "text";
+  dom.serpQueryKind.textContent = SOURCE_KIND_LABELS[srcKind] || srcKind;
+  dom.serpQueryText.textContent = entry.snippet || "Проверка креатива";
+}
+
+function returnToHome({ clearActive = true } = {}) {
+  closeSystemPopover();
+  closeExportMenu();
+  closeRefineDrawer();
+  if (clearActive) {
+    state.activeEntryId = null;
+    state.activeEntryObj = null;
+    state.activeDrillEntry = null;
+    state.batchDrillReturnId = null;
+    dom.resultsView.hidden = true;
+    dom.batchResultsView.hidden = true;
+    renderHistory();
+  }
+  setInputCollapsed(false);
+  setAppView("home");
+  window.scrollTo({ top: 0, behavior: "smooth" });
+  if (state.mode === "text") {
+    dom.inputText.focus();
+  } else if (state.mode === "url") {
+    dom.inputUrl.focus();
+  }
+}
+
+function toggleSystemPopover() {
+  const nextOpen = dom.systemPopover.hidden;
+  dom.systemPopover.hidden = !nextOpen;
+  dom.systemInfoBtn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+}
+
+function closeSystemPopover() {
+  dom.systemPopover.hidden = true;
+  dom.systemInfoBtn.setAttribute("aria-expanded", "false");
+}
+
+function autoResizeTextarea() {
+  if (!dom.inputText) return;
+  dom.inputText.style.height = "auto";
+  const nextH = Math.max(108, Math.min(dom.inputText.scrollHeight, 320));
+  dom.inputText.style.height = `${nextH}px`;
 }
 
 function updateKbCount(count) {
@@ -936,6 +1016,8 @@ async function fetchHealth() {
 function closeSecondaryDialogs() {
   if (dom.catalogDialog?.open) dom.catalogDialog.close();
   if (dom.tokenDialog?.open) dom.tokenDialog.close();
+  if (dom.refDialog?.open) dom.refDialog.close();
+  closeSystemPopover();
 }
 
 function abortInFlightCheck() {
@@ -982,8 +1064,8 @@ function clearSessionWorkspace() {
   clearInputError();
   closeRefineDrawer();
   closeExportMenu();
-  dom.inputCollapseBtn.hidden = true;
   setInputCollapsed(false);
+  setAppView("home");
 
   dom.createBrandForm.reset();
   dom.createProductForm.reset();
@@ -1018,13 +1100,15 @@ function handleUnauthorized(detail = "Сессия истекла. Войдит�
 function renderAuthChrome() {
   const isRbac = state.apiAuthMode === "rbac";
   dom.tokenBtn.hidden = isRbac;
-  dom.brandProductBar.hidden = !isRbac;
-  dom.historyBrandFilter.hidden = !isRbac;
+  dom.brandProductBar.hidden = !isRbac || state.allProducts.length === 0;
+  dom.brandSelect.hidden = true;
+  dom.historyBrandFilter.hidden = !isRbac || state.brands.length <= 1;
   dom.historyHeading.textContent = isRbac ? "История проверок" : "История сессии";
 
   if (isRbac && state.currentUser) {
     dom.userPill.hidden = false;
     const display = state.currentUser.full_name || state.currentUser.email || "Пользователь";
+    dom.userAvatar.textContent = (display.trim()[0] || "П").toUpperCase();
     dom.userDisplayName.textContent = display;
     dom.userDisplayName.title = state.currentUser.email || display;
     const role = state.currentUser.role || "author";
@@ -1185,15 +1269,14 @@ async function loadBrandsAndProducts() {
     state.brands = Array.isArray(brands) ? brands : [];
     state.allProducts = Array.isArray(allProducts) ? allProducts : [];
 
-    if (!state.brands.some((b) => b.id === state.selectedBrandId)) {
-      state.selectedBrandId = state.brands.length > 0 ? state.brands[0].id : "";
+    if (!state.allProducts.some((p) => p.id === state.selectedProductId)) {
+      state.selectedProductId = state.allProducts.length > 0 ? state.allProducts[0].id : "";
     }
+    const activeProd = getSelectedProduct();
+    state.selectedBrandId = activeProd ? activeProd.brand_id : "";
     state.products = state.selectedBrandId
       ? state.allProducts.filter((p) => p.brand_id === state.selectedBrandId)
-      : [];
-    if (!state.products.some((p) => p.id === state.selectedProductId)) {
-      state.selectedProductId = state.products.length > 0 ? state.products[0].id : "";
-    }
+      : [...state.allProducts];
 
     renderBrandSelectors();
     renderCatalogLists();
@@ -1213,6 +1296,11 @@ function getSelectedProduct() {
 }
 
 function renderBrandSelectors() {
+  const isRbac = state.apiAuthMode === "rbac";
+  dom.brandSelect.hidden = true;
+  dom.brandProductBar.hidden = !isRbac || state.allProducts.length === 0;
+  dom.historyBrandFilter.hidden = !isRbac || state.brands.length <= 1;
+
   clearNode(dom.brandSelect);
   dom.brandSelect.appendChild(el("option", { value: "", text: "Выберите бренд…" }));
   for (const b of state.brands) {
@@ -1228,23 +1316,45 @@ function renderBrandSelectors() {
   dom.historyBrandFilter.value = state.historyBrandFilter;
 
   clearNode(dom.productSelect);
-  dom.productSelect.appendChild(el("option", { value: "", text: "Выберите препарат…" }));
-  for (const p of state.products) {
-    dom.productSelect.appendChild(el("option", { value: p.id, text: p.name }));
+  const canCheckWithoutProduct = !state.currentUser || state.currentUser.brand_ids === null;
+  if (canCheckWithoutProduct) {
+    dom.productSelect.appendChild(el("option", { value: "", text: "Без привязки к препарату" }));
+  } else {
+    dom.productSelect.appendChild(el("option", { value: "", text: "Выберите препарат…" }));
   }
-  dom.productSelect.disabled = state.products.length === 0;
+
+  const brandsWithProducts = state.brands.filter((b) =>
+    state.allProducts.some((p) => p.brand_id === b.id),
+  );
+  if (brandsWithProducts.length > 1) {
+    for (const b of brandsWithProducts) {
+      const group = el("optgroup", { label: b.name });
+      for (const p of state.allProducts.filter((item) => item.brand_id === b.id)) {
+        group.appendChild(el("option", { value: p.id, text: p.name }));
+      }
+      dom.productSelect.appendChild(group);
+    }
+  } else {
+    for (const p of state.allProducts) {
+      dom.productSelect.appendChild(el("option", { value: p.id, text: p.name }));
+    }
+  }
+  dom.productSelect.disabled = state.allProducts.length === 0;
   dom.productSelect.value = state.selectedProductId;
 
   const prod = getSelectedProduct();
   if (prod && prod.active_ohlp_version_label) {
+    dom.ohlpVersionBadge.hidden = false;
     dom.ohlpVersionBadge.className = "ohlp-badge ohlp-badge--ok";
     dom.ohlpVersionBadge.textContent = `ОХЛП: ${prod.active_ohlp_version_label}`;
   } else if (prod) {
+    dom.ohlpVersionBadge.hidden = false;
     dom.ohlpVersionBadge.className = "ohlp-badge ohlp-badge--missing";
     dom.ohlpVersionBadge.textContent = "ОХЛП не загружена";
   } else {
+    dom.ohlpVersionBadge.hidden = true;
     dom.ohlpVersionBadge.className = "ohlp-badge";
-    dom.ohlpVersionBadge.textContent = "ОХЛП: не выбран препарат";
+    dom.ohlpVersionBadge.textContent = "";
   }
   updateRunButtonState();
 }
@@ -1572,6 +1682,8 @@ async function openHistoryEntry(entry) {
   state.activeVariantIdx = 0;
   state.diffModeByVariant = {};
   closeRefineDrawer();
+  setAppView("results");
+  setInputCollapsed(true);
   renderHistory();
   renderActiveEntry();
   setSidebarOpen(false);
@@ -1700,6 +1812,7 @@ function applyPreset(preset) {
 // ─── Input Modes & File Handling ────────────────────────────────────────────
 function setMode(nextMode, { focusTab = false } = {}) {
   state.mode = nextMode;
+  if (dom.searchFrame) dom.searchFrame.dataset.mode = nextMode;
   for (const tab of dom.modeTabs) {
     const active = tab.dataset.mode === nextMode;
     tab.classList.toggle("is-active", active);
@@ -1715,14 +1828,17 @@ function setMode(nextMode, { focusTab = false } = {}) {
 
 function setInputCollapsed(collapsed) {
   state.inputCollapsed = collapsed;
-  dom.inputCardBody.hidden = collapsed;
+  const inResults = document.body.getAttribute("data-view") === "results";
+  dom.inputSection.classList.toggle("is-collapsed", inResults && collapsed);
   dom.inputCollapseBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
-  dom.inputCollapseBtn.textContent = collapsed ? "Развернуть форму" : "Свернуть форму";
 }
 
 function updateCharCount() {
   const len = dom.inputText.value.length;
-  dom.textCharCount.textContent = `${len.toLocaleString("ru-RU")} ${pluralRu(len, "символ", "символа", "символов")}`;
+  dom.textCharCount.textContent = len > 0
+    ? `${len.toLocaleString("ru-RU")} ${pluralRu(len, "символ", "символа", "символов")} · ⌘↵`
+    : "";
+  autoResizeTextarea();
 }
 
 function clearImageFile(clearPresetToo = true) {
@@ -1980,7 +2096,7 @@ function updateRunButtonState() {
   dom.runBtn.disabled = !canRunCurrentInput();
   dom.optVariants.disabled = !dom.optIncludeRewrite.checked || state.running;
   dom.cancelRunBtn.hidden = !state.running;
-  dom.runBtnLabel.textContent = state.running ? "Идёт проверка…" : "Запустить проверку";
+  dom.runBtnLabel.textContent = state.running ? "Проверка…" : "Проверить";
 }
 
 function buildRequestDescriptorFromForm() {
@@ -2339,7 +2455,7 @@ async function executeBatchCheck(descriptor, feedbackList = []) {
     state.activeDrillEntry = null;
     state.batchDrillReturnId = null;
 
-    dom.inputCollapseBtn.hidden = false;
+    setAppView("results");
     setInputCollapsed(true);
     closeRefineDrawer();
     renderHistory();
@@ -2505,7 +2621,7 @@ async function executeCheck(descriptor, feedbackList = [], { onFailureRollback =
     state.activeVariantIdx = 0;
     state.diffModeByVariant = {};
 
-    dom.inputCollapseBtn.hidden = false;
+    setAppView("results");
     setInputCollapsed(true);
     closeRefineDrawer();
     renderHistory();
@@ -2613,9 +2729,10 @@ function getActiveEntry() {
   return null;
 }
 
-// ─── Session / Server History Sidebar ───────────────────────────────────────
+// ─── Session / Server History Drawer ────────────────────────────────────────
 function renderHistory() {
   dom.historyCount.textContent = String(state.history.length);
+  dom.historyCount.dataset.zero = state.history.length === 0 ? "true" : "false";
   clearNode(dom.historyList);
 
   if (state.history.length === 0) {
@@ -2701,6 +2818,8 @@ function renderBatchView(entry) {
   const compliant = isBatchCompliant(batch);
   const incompleteItems = getBatchIncompleteItems(batch);
 
+  setAppView("results");
+  updateSerpHeaderSummary(entry);
   dom.emptyState.hidden = true;
   dom.resultsView.hidden = true;
   dom.batchResultsView.hidden = false;
@@ -2739,12 +2858,12 @@ function renderBatchView(entry) {
 
   dom.batchKpiTotal.textContent = String(items.length);
   dom.batchKpiCrit.textContent = String(totalCritical);
-  dom.batchKpiCritCard.className = totalCritical > 0 ? "kpi-card kpi-card--crit" : "kpi-card";
+  dom.batchKpiCritCard.className = totalCritical > 0 ? "metric-chip metric-chip--crit" : "metric-chip";
   dom.batchKpiErr.textContent = String(failedItems);
-  dom.batchKpiErrCard.className = failedItems > 0 ? "kpi-card kpi-card--crit" : "kpi-card";
+  dom.batchKpiErrCard.className = failedItems > 0 ? "metric-chip metric-chip--crit" : "metric-chip";
   dom.batchKpiStatus.textContent = shortStatus;
   dom.batchKpiSub.textContent = compliant && incompleteItems.length === 0 ? "без блокеров" : "нужно внимание";
-  dom.batchKpiStatusCard.className = `kpi-card kpi-card--${tone}`;
+  dom.batchKpiStatusCard.className = `metric-chip metric-chip--${tone}`;
 
   if (incompleteItems.length > 0) {
     dom.batchIncompleteAlert.hidden = false;
@@ -2811,7 +2930,7 @@ function renderBatchView(entry) {
 
     const openBtn = el("button", {
       type: "button",
-      className: "secondary-btn ghost-btn--sm",
+      className: "secondary-btn secondary-btn--sm",
       text: "Открыть",
       onClick: () => drillIntoBatchItem(entry, item, sizeText, itemIndex),
     });
@@ -2903,7 +3022,8 @@ function renderActiveEntry() {
   if (!entry) {
     dom.resultsView.hidden = true;
     dom.batchResultsView.hidden = true;
-    dom.emptyState.hidden = false;
+    dom.emptyState.hidden = true;
+    setAppView("home");
     return;
   }
 
@@ -2915,7 +3035,8 @@ function renderActiveEntry() {
   if (!entry.result || !entry.result.report) {
     dom.resultsView.hidden = true;
     dom.batchResultsView.hidden = true;
-    dom.emptyState.hidden = false;
+    dom.emptyState.hidden = true;
+    setAppView("home");
     return;
   }
 
@@ -2924,10 +3045,39 @@ function renderActiveEntry() {
   const verdict = formatVerdict(report);
   const failed = getFailedCheckers(report);
   const contrastMissing = hasContrastUnavailable(report);
+  const violationsCount = Array.isArray(report.violations) ? report.violations.length : 0;
+  const variantsCount = Array.isArray(report.rewrite_variants) ? report.rewrite_variants.length : 0;
 
+  setAppView("results");
+  updateSerpHeaderSummary(entry);
   dom.emptyState.hidden = true;
   dom.batchResultsView.hidden = true;
   dom.resultsView.hidden = false;
+
+  // SERP Persona Tab Counters & Inline Quick Metrics
+  dom.personaLegalCount.textContent = violationsCount > 0 ? String(violationsCount) : "";
+  dom.personaMarketerCount.textContent = variantsCount > 0 ? String(variantsCount) : "";
+  clearNode(dom.serpQuickMetrics);
+  const drugLabelShort = DRUG_CLASS_LABELS[report.drug_class] || report.drug_class || "—";
+  dom.serpQuickMetrics.appendChild(el("span", { className: "badge badge--neutral", text: drugLabelShort }));
+  if (counts.CRITICAL > 0) {
+    dom.serpQuickMetrics.appendChild(
+      el("span", { className: "badge badge--critical tabular", text: `Критичных: ${counts.CRITICAL}` }),
+    );
+  } else if (isIncompleteReport(report)) {
+    dom.serpQuickMetrics.appendChild(el("span", { className: "badge badge--warning", text: "Проверка неполная" }));
+  } else {
+    dom.serpQuickMetrics.appendChild(el("span", { className: "badge badge--ok", text: "Без блокеров" }));
+  }
+  if (report.banner_geometry) {
+    const geoArea = Number(report.banner_geometry.disclaimer_area_pct || 0).toFixed(1);
+    dom.serpQuickMetrics.appendChild(
+      el("span", {
+        className: report.banner_geometry.passed ? "badge badge--ok tabular" : "badge badge--critical tabular",
+        text: `Дисклеймер: ${geoArea}%`,
+      }),
+    );
+  }
 
   if (entry.isBatchItem && state.batchDrillReturnId) {
     dom.batchBackBar.hidden = false;
@@ -2982,23 +3132,22 @@ function renderActiveEntry() {
     );
   }
 
-  // Responsive KPI Cards (+ Banner Geometry KPI card when applicable)
+  // Compact Fact Box Metrics (+ Banner Geometry row when applicable)
   dom.kpiDrugClass.textContent = DRUG_CLASS_LABELS[report.drug_class] || report.drug_class;
   dom.kpiSourceKind.textContent = SOURCE_KIND_LABELS[report.source_kind] || report.source_kind;
   dom.kpiTotalViolations.textContent = String((report.violations || []).length);
   dom.kpiSevBreakdown.textContent = `${counts.CRITICAL} крит. · ${counts.WARNING} пред. · ${counts.RECOMMENDATION} рек.`;
   dom.kpiCriticalCount.textContent = String(counts.CRITICAL);
-  dom.kpiCriticalCard.className = counts.CRITICAL > 0 ? "kpi-card kpi-card--crit" : "kpi-card";
+  dom.kpiCriticalCard.className = counts.CRITICAL > 0 ? "fact-row fact-row--crit" : "fact-row";
   dom.kpiFz38Status.textContent = verdict.short;
   dom.kpiFz38Sub.textContent = isReportCompliant(report) && !isIncompleteReport(report)
     ? "запуск без блокеров"
     : "требуется внимание";
-  dom.kpiStatusCard.className = `kpi-card kpi-card--${verdict.tone}`;
+  dom.kpiStatusCard.className = `fact-row fact-row--${verdict.tone}`;
 
   const geo = report.banner_geometry;
   if (geo || contrastMissing) {
     dom.kpiBannerGeometry.hidden = false;
-    dom.singleKpiGrid.className = "kpi-grid kpi-grid--five";
     if (geo) {
       const areaPct = Number(geo.disclaimer_area_pct || 0).toFixed(1);
       const reqPct = Number(geo.required_area_pct || 5).toFixed(0);
@@ -3013,18 +3162,17 @@ function renderActiveEntry() {
         dom.kpiGeoContrast.textContent = "Контраст: не измерялся";
       }
       dom.kpiBannerGeometry.className = !geo.passed
-        ? "kpi-card kpi-card--crit"
+        ? "fact-row fact-row--geo fact-row--crit"
         : contrastMissing
-          ? "kpi-card kpi-card--warn"
-          : "kpi-card kpi-card--ok";
+          ? "fact-row fact-row--geo fact-row--warn"
+          : "fact-row fact-row--geo fact-row--ok";
     } else {
       dom.kpiGeoArea.textContent = "Не измерена";
       dom.kpiGeoContrast.textContent = "Контраст не измерен";
-      dom.kpiBannerGeometry.className = "kpi-card kpi-card--warn";
+      dom.kpiBannerGeometry.className = "fact-row fact-row--geo fact-row--warn";
     }
   } else {
     dom.kpiBannerGeometry.hidden = true;
-    dom.singleKpiGrid.className = "kpi-grid";
   }
 
   // Partial results / incomplete warning (failed_checkers + banner_contrast_unavailable)
@@ -3078,11 +3226,9 @@ function renderActiveEntry() {
 
   // Approve button & notice (role-gated in RBAC mode)
   updateApproveButtonState(entry);
-  if (entry.approved && entry.approvedPath) {
+  if (entry.approved) {
     dom.approvedNotice.hidden = false;
-    clearNode(dom.approvedNotice);
-    dom.approvedNotice.appendChild(document.createTextNode("Отчёт утверждён в базу знаний: "));
-    dom.approvedNotice.appendChild(el("code", { text: entry.approvedPath }));
+    dom.approvedNotice.textContent = "Отчёт утверждён и добавлен в базу знаний.";
   } else {
     dom.approvedNotice.hidden = true;
   }
@@ -3118,31 +3264,38 @@ function renderAnnotatedSource(report, segments) {
     }
     const sevMeta = SEVERITY_META[seg.severity] || SEVERITY_META.WARNING;
     const ruleLabel = RULE_LABELS[seg.rule_id] || seg.rule_id || seg.severity;
-    const btn = el("button", {
-      type: "button",
+    const spanBtn = el("span", {
+      role: "button",
+      tabindex: "0",
       className: `hl ${sevMeta.hlClass}`,
-      title: `${sevMeta.label}: ${ruleLabel} — нажмите для перехода к строке`,
+      title: `${sevMeta.label}: ${ruleLabel} — нажмите для перехода к нарушению`,
       "aria-label": `Перейти к нарушению: ${sevMeta.label}, ${ruleLabel}`,
       dataset: { violationIndex: seg.violation_index },
       text: seg.text || "",
       onClick: () => jumpToViolationRow(seg.violation_index),
+      onKeydown: (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          jumpToViolationRow(seg.violation_index);
+        }
+      },
     });
-    dom.annotatedText.appendChild(btn);
+    dom.annotatedText.appendChild(spanBtn);
   }
 }
 
 function jumpToViolationRow(origIndex) {
   const activePanel = state.persona === "marketer" ? dom.personaMarketerPanel : dom.personaLegalPanel;
-  const row = activePanel.querySelector(`tr[data-violation-index="${CSS.escape(String(origIndex))}"]`);
-  if (!row) {
-    showToast("Нарушение не найдено в текущей таблице.", "warn");
+  const target = activePanel.querySelector(`[data-violation-index="${CSS.escape(String(origIndex))}"]`);
+  if (!target) {
+    showToast("Нарушение не найдено в текущем разделе.", "warn");
     return;
   }
-  row.scrollIntoView({ behavior: "smooth", block: "center" });
-  row.classList.remove("row-flash");
+  target.scrollIntoView({ behavior: "smooth", block: "center" });
+  target.classList.remove("row-flash");
   // Force reflow so rapid consecutive clicks restart the flash animation.
-  void row.offsetWidth;
-  row.classList.add("row-flash");
+  void target.offsetWidth;
+  target.classList.add("row-flash");
 }
 
 function buildViolationsTable(
@@ -3150,37 +3303,37 @@ function buildViolationsTable(
   { includeIntent = false, includePrecedents = false, drugClass = null } = {},
 ) {
   const sorted = sortedViolationsWithIndex(violations);
-  const colgroup = el("colgroup", null, [
-    el("col", { className: "col-src" }),
-    el("col", { className: "col-fix" }),
-    el("col", { className: "col-cmt" }),
-  ]);
-  const thead = el("thead", null, [
-    el("tr", null, [
-      el("th", { scope: "col", text: "Исходный текст" }),
-      el("th", { scope: "col", text: "Compliant вариант" }),
-      el("th", { scope: "col", text: "Статья и комментарий" }),
-    ]),
-  ]);
-  const tbody = el("tbody");
+  const list = el("div", { className: "violations-list" });
 
-  for (const { violation: v, origIndex } of sorted) {
+  sorted.forEach(({ violation: v, origIndex }, idx) => {
     const sevMeta = SEVERITY_META[v.severity] || { label: v.severity, badgeClass: "badge--neutral" };
     const ruleLabel = RULE_LABELS[v.rule_id] || v.rule_id;
     const sourceLabel = formatRuleSource(v.rule_id, drugClass);
 
-    const commentChildren = [
-      el("div", { className: "cmt-head" }, [
-        el("span", { className: `badge ${sevMeta.badgeClass}`, text: sevMeta.label }),
-        el("span", { className: "cmt-rule", text: ruleLabel }),
-        sourceLabel ? el("span", { className: "cmt-article", text: sourceLabel }) : null,
+    const cardChildren = [
+      el("div", { className: "v-card-head" }, [
+        el("div", { className: "v-card-title-wrap" }, [
+          el("span", { className: `badge ${sevMeta.badgeClass}`, text: sevMeta.label }),
+          el("span", { className: "v-card-title", text: `${idx + 1}. ${ruleLabel}` }),
+        ]),
+        sourceLabel ? el("span", { className: "v-card-art", text: sourceLabel }) : null,
       ]),
-      el("p", { className: "cmt-exp", text: v.explanation || "" }),
+      el("div", { className: "v-compare" }, [
+        el("div", { className: v.quote ? "v-quote-box" : "v-quote-box v-quote-box--absent" }, [
+          el("span", { className: "v-box-kicker", text: "Было в креативе" }),
+          document.createTextNode(v.quote ? `«${v.quote}»` : "(отсутствует в креативе)"),
+        ]),
+        el("div", { className: "v-fix-box" }, [
+          el("span", { className: "v-box-kicker", text: "Compliant-правка" }),
+          document.createTextNode(v.suggested_fix || "—"),
+        ]),
+      ]),
+      el("p", { className: "v-explanation", text: v.explanation || "" }),
     ];
 
     if (includeIntent && v.intent_hypothesis) {
-      commentChildren.push(
-        el("div", { className: "cmt-intent" }, [
+      cardChildren.push(
+        el("div", { className: "v-extra-note" }, [
           el("strong", { text: "Замысел бренда: " }),
           document.createTextNode(v.intent_hypothesis),
         ]),
@@ -3193,28 +3346,20 @@ function buildViolationsTable(
         const base = `${ref.party || "Дело"} ${year}`.trim();
         return ref.fine_rub ? `${base} (${formatRub(ref.fine_rub)})` : base;
       });
-      commentChildren.push(
-        el("div", { className: "cmt-prec" }, [
+      cardChildren.push(
+        el("div", { className: "v-extra-note" }, [
           el("strong", { text: "Похожие дела: " }),
           document.createTextNode(summaryPieces.join("; ")),
         ]),
       );
     }
 
-    const tr = el("tr", { dataset: { violationIndex: origIndex } }, [
-      el("td", {
-        className: v.quote ? "quote-cell" : "quote-cell--absent",
-        text: v.quote ? `«${v.quote}»` : "(отсутствует в креативе)",
-      }),
-      el("td", { text: v.suggested_fix || "—" }),
-      el("td", null, commentChildren),
-    ]);
-    tbody.appendChild(tr);
-  }
+    list.appendChild(
+      el("article", { className: "violation-card", dataset: { violationIndex: origIndex } }, cardChildren),
+    );
+  });
 
-  return el("div", { className: "table-wrap" }, [
-    el("table", { className: "violations-table" }, [colgroup, thead, tbody]),
-  ]);
+  return list;
 }
 
 function buildPrecedentCard(ref) {
@@ -3257,38 +3402,38 @@ function renderLegalPersona(entry) {
   const counts = countBySeverity(report.violations);
   clearNode(dom.personaLegalPanel);
 
-  // Severity summary row
+  // Compact severity summary strip
   dom.personaLegalPanel.appendChild(
-    el("div", { className: "sev-grid" }, [
-      el("div", { className: "sev-card sev-card--crit" }, [
+    el("div", { className: "sev-strip" }, [
+      el("div", { className: "sev-pill-card sev-pill-card--crit" }, [
         el("div", null, [
-          el("span", { className: "sev-card-label", text: "Блокеры запуска" }),
-          el("span", { className: "sev-card-desc", text: "CRITICAL — высокий риск штрафа ФАС" }),
+          el("span", { className: "sev-pill-label", text: "Блокеры запуска" }),
+          el("span", { className: "sev-pill-sub", text: "CRITICAL · риск ФАС" }),
         ]),
-        el("span", { className: "sev-card-num tabular", text: String(counts.CRITICAL) }),
+        el("span", { className: "sev-pill-num tabular", text: String(counts.CRITICAL) }),
       ]),
-      el("div", { className: "sev-card sev-card--warn" }, [
+      el("div", { className: "sev-pill-card sev-pill-card--warn" }, [
         el("div", null, [
-          el("span", { className: "sev-card-label", text: "Рискованные" }),
-          el("span", { className: "sev-card-desc", text: "WARNING — нужна юр. проверка" }),
+          el("span", { className: "sev-pill-label", text: "Рискованные" }),
+          el("span", { className: "sev-pill-sub", text: "WARNING · юр. проверка" }),
         ]),
-        el("span", { className: "sev-card-num tabular", text: String(counts.WARNING) }),
+        el("span", { className: "sev-pill-num tabular", text: String(counts.WARNING) }),
       ]),
-      el("div", { className: "sev-card sev-card--rec" }, [
+      el("div", { className: "sev-pill-card sev-pill-card--rec" }, [
         el("div", null, [
-          el("span", { className: "sev-card-label", text: "Стилистические" }),
-          el("span", { className: "sev-card-desc", text: "RECOMMENDATION — на усмотрение" }),
+          el("span", { className: "sev-pill-label", text: "Рекомендации" }),
+          el("span", { className: "sev-pill-sub", text: "на усмотрение" }),
         ]),
-        el("span", { className: "sev-card-num tabular", text: String(counts.RECOMMENDATION) }),
+        el("span", { className: "sev-pill-num tabular", text: String(counts.RECOMMENDATION) }),
       ]),
     ]),
   );
 
-  // Prioritized Violations Table
-  const tableCard = el("section", { className: "card" }, [
+  // Prioritized Violations Stream
+  const tableCard = el("section", { className: "surface-card" }, [
     el("div", { className: "section-head" }, [
-      el("h3", { className: "section-title", text: "Нарушения (по приоритету)" }),
-      el("p", { className: "section-sub", text: "Статьи ФЗ-38 и ссылки на похожие решения ФАС" }),
+      el("h3", { className: "section-title", text: "Найденные нарушения" }),
+      el("p", { className: "section-sub", text: "По приоритету · статьи ФЗ-38 и практика ФАС" }),
     ]),
   ]);
   if (Array.isArray(report.violations) && report.violations.length > 0) {
@@ -3324,7 +3469,7 @@ function renderLegalPersona(entry) {
           el("div", { className: "prec-group-head" }, [
             el("span", { className: "badge badge--critical", text: "КРИТИЧНО" }),
             el("strong", { text: ruleLabel }),
-            artRef ? el("span", { className: "cmt-article", text: `${artRef} · прецедентов: ${v.precedents.length}` }) : null,
+            artRef ? el("span", { className: "v-card-art", text: `${artRef} · дел: ${v.precedents.length}` }) : null,
           ]),
           v.quote ? el("blockquote", { className: "prec-group-quote", text: `«${v.quote}»` }) : null,
           cardsGrid,
@@ -3332,10 +3477,10 @@ function renderLegalPersona(entry) {
       );
     }
     dom.personaLegalPanel.appendChild(
-      el("section", { className: "card" }, [
+      el("section", { className: "surface-card" }, [
         el("div", { className: "section-head" }, [
           el("h3", { className: "section-title", text: "Прецеденты ФАС по критичным нарушениям" }),
-          el("p", { className: "section-sub", text: "Из базы решений ФАС и утверждённых внутренних отчётов" }),
+          el("p", { className: "section-sub", text: "Из базы решений ФАС и утверждённых отчётов" }),
         ]),
         groups,
       ]),
@@ -3368,7 +3513,7 @@ function renderLegalPersona(entry) {
                 el("span", { className: `score-pill score-pill--${tone}`, text: total !== null ? `${total}/100` : "—/100" }),
                 el("button", {
                   type: "button",
-                  className: "ghost-btn ghost-btn--sm",
+                  className: "secondary-btn secondary-btn--sm",
                   text: "Копировать",
                   onClick: () => copyTextToClipboard(variant.text, `Вариант «${frameLabel}» скопирован`),
                 }),
@@ -3383,13 +3528,13 @@ function renderLegalPersona(entry) {
     }
 
     const details = el("details", null, [
-      el("summary", { className: "ref-summary" }, [
+      el("summary", { className: "collapse-summary" }, [
         el("span", { text: `Compliant-переписанные варианты (${countLabel}) — справочно` }),
         createSvgIcon([{ tag: "polyline", attrs: { points: "6 9 12 15 18 9" } }], 16),
       ]),
       body,
     ]);
-    dom.personaLegalPanel.appendChild(el("section", { className: "card collapse-card" }, [details]));
+    dom.personaLegalPanel.appendChild(el("section", { className: "surface-card collapse-card" }, [details]));
   }
 }
 
@@ -3460,7 +3605,7 @@ function renderMarketerPersona(entry) {
   clearNode(dom.personaMarketerPanel);
 
   // 1. Rewrite Variants FIRST
-  const variantsCard = el("section", { className: "card" }, [
+  const variantsCard = el("section", { className: "surface-card" }, [
     el("div", { className: "section-head" }, [
       el("h3", { className: "section-title", text: "Compliant-варианты переписки" }),
       el("p", { className: "section-sub", text: "Выберите рамку под tone-of-voice бренда, сравните правки и скопируйте" }),
@@ -3594,7 +3739,7 @@ function renderMarketerPersona(entry) {
       }
       card.appendChild(
         el("details", { className: "residual-details" }, [
-          el("summary", { className: "ref-summary" }, [
+          el("summary", { className: "collapse-summary" }, [
             el("span", { text: `Остаточные нарушения (${activeVariant.recheck_violations.length})` }),
             createSvgIcon([{ tag: "polyline", attrs: { points: "6 9 12 15 18 9" } }], 15),
           ]),
@@ -3605,14 +3750,14 @@ function renderMarketerPersona(entry) {
 
     // Per-variant feedback
     const fbTextarea = el("textarea", {
-      className: "text-input text-input--sm",
+      className: "field-textarea field-textarea--sm",
       rows: "2",
       placeholder: "Например: «Сделайте формулировку короче и теплее».",
       "aria-label": `Комментарий по варианту ${frameLabel}`,
     });
     const fbSubmit = el("button", {
       type: "button",
-      className: "primary-btn",
+      className: "ya-cta-btn",
       disabled: true,
       text: "Доработать с этим комментарием",
       onClick: () => {
@@ -3628,7 +3773,7 @@ function renderMarketerPersona(entry) {
 
     card.appendChild(
       el("details", { className: "variant-feedback-details" }, [
-        el("summary", { className: "ref-summary" }, [
+        el("summary", { className: "collapse-summary collapse-summary--subtle" }, [
           el("span", { text: "Доработать этот вариант" }),
           createSvgIcon([{ tag: "polyline", attrs: { points: "6 9 12 15 18 9" } }], 15),
         ]),
@@ -3646,7 +3791,7 @@ function renderMarketerPersona(entry) {
     variantsCard.appendChild(
       el("p", {
         className: "muted",
-        text: "Переписка не запускалась (опция «Сгенерировать compliant-варианты» была отключена). Включите её и перезапустите проверку.",
+        text: "Переписка не запускалась (опция «Переписать» была отключена). Включите её и перезапустите проверку.",
       }),
     );
   } else {
@@ -3659,8 +3804,8 @@ function renderMarketerPersona(entry) {
   }
   dom.personaMarketerPanel.appendChild(variantsCard);
 
-  // 2. Violations table with intent_hypothesis
-  const tableCard = el("section", { className: "card" }, [
+  // 2. Violations cards with intent_hypothesis
+  const tableCard = el("section", { className: "surface-card" }, [
     el("div", { className: "section-head" }, [
       el("h3", { className: "section-title", text: "Что менять в исходнике" }),
       el("p", { className: "section-sub", text: "Фокус на «было → стало» и коммерческом замысле бренда" }),
@@ -3693,9 +3838,9 @@ function renderMarketerPersona(entry) {
       body.appendChild(el("div", null, [el("strong", { text: ruleLabel }), cardsGrid]));
     }
     dom.personaMarketerPanel.appendChild(
-      el("section", { className: "card collapse-card" }, [
+      el("section", { className: "surface-card collapse-card" }, [
         el("details", null, [
-          el("summary", { className: "ref-summary" }, [
+          el("summary", { className: "collapse-summary" }, [
             el("span", { text: `Прецеденты ФАС по этим нарушениям (${totalPrec})` }),
             createSvgIcon([{ tag: "polyline", attrs: { points: "6 9 12 15 18 9" } }], 16),
           ]),
@@ -3721,9 +3866,9 @@ function renderMarketerPersona(entry) {
       );
     }
     dom.personaMarketerPanel.appendChild(
-      el("section", { className: "card collapse-card" }, [
+      el("section", { className: "surface-card collapse-card" }, [
         el("details", null, [
-          el("summary", { className: "ref-summary" }, [
+          el("summary", { className: "collapse-summary" }, [
             el("span", { text: "Задействованные нормы ФЗ-38 и MLR в этом отчёте" }),
             createSvgIcon([{ tag: "polyline", attrs: { points: "6 9 12 15 18 9" } }], 16),
           ]),
@@ -3831,7 +3976,7 @@ async function handleApprove() {
     if (isActive()) {
       renderActiveEntry();
     }
-    showToast("Отчёт утверждён в базу знаний", "ok");
+    showToast("Отчёт утверждён и добавлен в базу знаний", "ok");
   } catch (err) {
     if (isActive()) updateApproveButtonState(entry);
     showToast(`Не удалось утвердить отчёт: ${err?.message || "ошибка"}`, "err");
@@ -3988,10 +4133,26 @@ function setSidebarOpen(open) {
 function bindEvents() {
   dom.themeToggle.addEventListener("click", toggleTheme);
 
+  dom.homeLogoBtn.addEventListener("click", () => returnToHome({ clearActive: true }));
+  dom.newCheckBtn.addEventListener("click", () => returnToHome({ clearActive: true }));
+
   dom.sidebarToggle.addEventListener("click", () => {
+    closeSystemPopover();
     setSidebarOpen(!dom.sidebar.classList.contains("is-open"));
   });
+  dom.sidebarCloseBtn.addEventListener("click", () => setSidebarOpen(false));
   dom.sidebarBackdrop.addEventListener("click", () => setSidebarOpen(false));
+
+  dom.refOpenBtn.addEventListener("click", () => {
+    closeSystemPopover();
+    if (typeof dom.refDialog.showModal === "function") dom.refDialog.showModal();
+  });
+  dom.refCloseBtn.addEventListener("click", () => dom.refDialog.close());
+
+  dom.systemInfoBtn.addEventListener("click", (event) => {
+    event.stopPropagation();
+    toggleSystemPopover();
+  });
 
   dom.tokenBtn.addEventListener("click", openTokenDialog);
   dom.errorTokenBtn.addEventListener("click", openTokenDialog);
@@ -4032,6 +4193,8 @@ function bindEvents() {
   });
   dom.productSelect.addEventListener("change", () => {
     state.selectedProductId = dom.productSelect.value;
+    const prod = getSelectedProduct();
+    state.selectedBrandId = prod ? prod.brand_id : "";
     renderBrandSelectors();
   });
   dom.historyBrandFilter.addEventListener("change", () => {
@@ -4053,6 +4216,10 @@ function bindEvents() {
 
   dom.inputCollapseBtn.addEventListener("click", () => {
     setInputCollapsed(!state.inputCollapsed);
+    if (!state.inputCollapsed && state.mode === "text") {
+      dom.inputText.focus();
+      autoResizeTextarea();
+    }
   });
 
   // Segmented input tabs + keyboard arrows
@@ -4133,17 +4300,11 @@ function bindEvents() {
     }
   });
 
-  // Annotated panel toggle & pin
+  // Annotated panel toggle
   dom.annotatedToggle.addEventListener("click", () => {
     const expanded = dom.annotatedToggle.getAttribute("aria-expanded") === "true";
     dom.annotatedToggle.setAttribute("aria-expanded", expanded ? "false" : "true");
     dom.annotatedBody.hidden = expanded;
-  });
-  dom.annotatedPinBtn.addEventListener("click", () => {
-    state.annotatedPinned = !state.annotatedPinned;
-    dom.annotatedPanel.classList.toggle("is-pinned", state.annotatedPinned);
-    dom.annotatedPinBtn.setAttribute("aria-pressed", state.annotatedPinned ? "true" : "false");
-    dom.annotatedPinBtn.textContent = state.annotatedPinned ? "Открепить" : "Закрепить";
   });
 
   // Persona switcher + arrow keys
@@ -4173,7 +4334,15 @@ function bindEvents() {
     const entry = getActiveEntry();
     if (entry) downloadPassport(entry, "pdf", dom.waiverNoteInput.value);
   });
+  dom.quickPassportBtn.addEventListener("click", () => {
+    const entry = getActiveEntry();
+    if (entry) downloadPassport(entry, "pdf", dom.waiverNoteInput.value);
+  });
   dom.batchPassportPdfBtn.addEventListener("click", () => {
+    const entry = getActiveEntry();
+    if (entry && entry.kind === "batch") downloadPassport(entry, "pdf", dom.batchWaiverNoteInput.value);
+  });
+  dom.batchQuickPdfBtn.addEventListener("click", () => {
     const entry = getActiveEntry();
     if (entry && entry.kind === "batch") downloadPassport(entry, "pdf", dom.batchWaiverNoteInput.value);
   });
@@ -4200,6 +4369,9 @@ function bindEvents() {
     if (!dom.exportMenu.hidden && !dom.exportMenu.contains(event.target) && event.target !== dom.exportMenuBtn) {
       closeExportMenu();
     }
+    if (!dom.systemPopover.hidden && !dom.systemPopover.contains(event.target) && !dom.systemInfoBtn.contains(event.target)) {
+      closeSystemPopover();
+    }
   });
 
   dom.approveBtn.addEventListener("click", handleApprove);
@@ -4225,6 +4397,7 @@ function bindEvents() {
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
       closeExportMenu();
+      closeSystemPopover();
       setSidebarOpen(false);
     }
   });
@@ -4233,6 +4406,8 @@ function bindEvents() {
 // ─── Bootstrap ──────────────────────────────────────────────────────────────
 async function init() {
   populateArt24Reference();
+  setAppView("home");
+  renderHistory();
   applyPersona(state.persona);
   updateCharCount();
   updateRunButtonState();
