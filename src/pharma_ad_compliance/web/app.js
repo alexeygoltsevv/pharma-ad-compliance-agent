@@ -1738,6 +1738,7 @@ function buildAnnotatedSegmentsLocal(text, violations) {
 }
 
 async function fetchPresets() {
+  if (!dom.presetsContainer) return;
   clearNode(dom.presetsContainer);
   try {
     const resp = await fetch("/api/v1/presets", {
@@ -1770,6 +1771,7 @@ async function fetchPresets() {
 }
 
 function renderPresets() {
+  if (!dom.presetsContainer) return;
   clearNode(dom.presetsContainer);
   if (state.presets.length === 0) {
     dom.presetsContainer.appendChild(el("span", { className: "muted", text: "Нет пресетов." }));
