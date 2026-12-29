@@ -766,7 +766,7 @@ async def test_seed_fas_decisions_is_idempotent_and_offline_safe(
 ) -> None:
     repo_case_law = Path(__file__).resolve().parent.parent / "case_law"
     inserted = await seed_fas_decisions(db_session, root=repo_case_law)
-    assert inserted == 10  # 12 files, 2 have empty rule_ids (out of scope)
+    assert inserted == 27  # all 27 verified decisions have non-empty rule_ids
 
     # Second run must be idempotent.
     assert await seed_fas_decisions(db_session, root=repo_case_law) == 0
@@ -774,7 +774,7 @@ async def test_seed_fas_decisions_is_idempotent_and_offline_safe(
     ids = await _seed_orgs_and_brands(db_session)
     scope_a = _scope(ids["org_a"], ids["user_a"])
     rows = await KnowledgeRepository(db_session).list_visible(scope_a, source="fas")
-    assert len(rows) == 10
+    assert len(rows) == 27
     assert all(r.scope == "global" and r.org_id is None and r.embedding is None for r in rows)
 
     # Custom root with stub embed_fn and one malformed file.
