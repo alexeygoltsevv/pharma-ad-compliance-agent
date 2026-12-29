@@ -763,7 +763,7 @@ def test_seed_fas_indexes_real_decisions_and_is_idempotent(
     runner: CliRunner, tmp_path: Path
 ) -> None:
     db_url = f"sqlite+aiosqlite:///{tmp_path / 'fas.db'}"
-    expected_indexed = 10  # 12 files, 2 have empty rule_ids (out of scope)
+    expected_indexed = 27  # all 27 verified decisions have non-empty rule_ids
 
     first = runner.invoke(
         app,

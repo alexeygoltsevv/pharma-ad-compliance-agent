@@ -1,30 +1,33 @@
 # case_law
 
-Real-world basis for the agents: public FAS decisions on FZ-38 art. 24 violations,
-plus a regression dataset derived from them.
+Реальная база правоприменительной практики по рекламе лекарственных средств и БАД в РФ:
+решения **ФАС России**, региональных **УФАС**, **арбитражных судов**, а также материалы
+**Роскомнадзора** и **Росздравнадзора** по **ст. 24, 25, 5 и 18.1 ФЗ-38 «О рекламе»**
+и регрессионный датасет на их основе.
 
 ```
 case_law/
-  fas_decisions/         # raw, one .md per decision (link + verbatim ad text + verdict)
-  regression_dataset/    # *.jsonl — automated test cases for `make eval`
+  fas_decisions/         # верифицированные решения (один .md на кейс: метаданные, цитата, нормы, штраф, ссылка)
+  regression_dataset/    # *.jsonl — тест-кейсы для `make eval`
+  research/              # сводки исследовательских прогонов
+  approved_reports/      # утверждённые эталоны (локальный режим)
 ```
 
-## Why this folder exists
+## Зачем нужна эта папка
 
-Most "compliance with LLMs" repos are wrappers over a generic safety prompt.
-This one is grounded in actual FAS practice: every checker has been validated
-against rulings the regulator has already published.
+База прецедентов используется системой на двух уровнях:
+1. **В проверках и отчётах:** к найденным критическим нарушениям автоматически подбираются
+   похожие дела с указанием органа, года, суммы штрафа и сути нарушения (лексический индекс +
+   гибридный RAG в PostgreSQL `pgvector` после `compliance seed-fas`).
+2. **В контроле качества:** каждое решение в `fas_decisions/*.md` привязано к строке в
+   `regression_dataset/*.jsonl` (проверяется тестом `tests/test_regression_wiring.py`).
 
-Sources are taken from https://fas.gov.ru only — public, no closed access required.
+## Как добавить новое решение
 
-## Adding a decision
+1. Создайте `fas_decisions/<YYYY-MM-DD>-<short-slug>.md` с YAML-frontmatter (`case_id`, `date`,
+   `party`, `product`, `rule_ids`, `fine_rub`, `url`, `short_quote`) и кратким разбором.
+2. Добавьте соответствующую строку с `id: "fas-<YYYY-MM-DD>-<short-slug>"` в
+   `regression_dataset/fas_practice.jsonl`.
+3. Запустите `make test` и переиндексируйте базу: `compliance seed-fas`.
 
-1. Find the ruling on https://fas.gov.ru (search: «нарушение статьи 24 закона о рекламе»).
-2. Create `fas_decisions/<YYYY-MM-DD>-<short-slug>.md` with:
-   - Permalink to the FAS page
-   - The ad text quoted in the decision (verbatim)
-   - The rules cited by FAS (mapped to our `RuleId` enum)
-   - The verdict and fine amount
-3. Add at least one `regression_dataset/*.jsonl` line referencing it.
-
-See `docs/evaluation.md` for the regression file format.
+Подробнее о формате регрессии — в `docs/evaluation.md`.
