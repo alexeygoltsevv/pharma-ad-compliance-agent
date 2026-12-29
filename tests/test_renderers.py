@@ -14,9 +14,9 @@ from pharma_ad_compliance.renderers import (
     format_plain_text_report,
     format_precedent_full,
     format_precedents_line,
+    format_rule_source,
     format_severity_badge,
     format_table_rows,
-    format_telegram_chunks,
     render_violations_table_html,
     score_badge,
     severity_emoji,
@@ -306,6 +306,34 @@ def test_format_table_rows_skeleton():
     assert "ФЗ-38" in row["Комментарий (источник)"]
 
 
+def test_format_table_rows_omits_fz38_for_brand_stopword():
+    r = _report(
+        _v(Severity.WARNING, rule_id=RuleId.BRAND_STOPWORD, quote="панацея"),
+        _v(Severity.CRITICAL, rule_id=RuleId.OHLP_MISMATCH, quote="лечит всё"),
+    )
+    rows = format_table_rows(r)
+    statutory_comment = rows[0]["Комментарий (источник)"]
+    stopword_comment = rows[1]["Комментарий (источник)"]
+    assert "ст. 24 ч. 6 (ОХЛП / ИМП) ФЗ-38" in statutory_comment
+    assert "редполитика бренда (MLR)" in stopword_comment
+    assert "ФЗ-38" not in stopword_comment
+
+
+def test_format_rule_source_handles_stopword_and_bad_disclaimer():
+    assert format_rule_source(RuleId.BRAND_STOPWORD) == "редполитика бренда (MLR)"
+    assert format_rule_source(RuleId.BRAND_STOPWORD, DrugClass.BAD) == "редполитика бренда (MLR)"
+    assert (
+        format_rule_source(RuleId.ART24_DISCLAIMER_AREA, DrugClass.BAD)
+        == "ст. 25 ч. 1.1 (площадь ≥ 10%) ФЗ-38"
+    )
+    assert (
+        format_rule_source(RuleId.ART24_DISCLAIMER_AREA, DrugClass.OTC)
+        == "ст. 24 ч. 7 (площадь ≥ 5%) ФЗ-38"
+    )
+    assert format_rule_source(RuleId.OHLP_MISMATCH) == "ст. 24 ч. 6 (ОХЛП / ИМП) ФЗ-38"
+    assert format_rule_source("UNKNOWN_RULE") == ""
+
+
 def test_format_table_rows_handles_missing_quote_and_fix():
     r = _report(_v(Severity.CRITICAL, quote=None, suggested_fix=None))
     row = format_table_rows(r)[0]
@@ -382,5 +410,6 @@ def test_renderer_module_exports_cleanly():
     assert callable(format_markdown_report)
     assert callable(format_html_report)
     assert callable(format_plain_text_report)
-    assert callable(format_telegram_chunks)
+    assert not hasattr(r, "format_telegram_chunks")
+    assert not hasattr(exp, "format_telegram_chunks")
     assert r.format_markdown_report is exp.format_markdown_report

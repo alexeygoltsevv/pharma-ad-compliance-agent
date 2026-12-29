@@ -1,9 +1,10 @@
 """Pure-Python report renderers and export formatters for `ComplianceReport`.
 
-UI-framework-free helpers shared by the FastAPI Web UI, CLI, and Telegram bot:
-- `_shared` — label tables, severity badges, precedent formatting, table rows
-- `export`  — inline annotation segments, word diffs, plain-text/Markdown/HTML
-              report formatters, and Telegram HTML chunks
+UI-framework-free helpers shared by the FastAPI Web UI and CLI:
+- `_shared`  — label tables, severity badges, precedent formatting, table rows
+- `export`   — inline annotation segments, word diffs, and plain-text/Markdown/HTML
+               report formatters
+- `passport` — downloadable HTML/PDF «Паспорт пре-чека» for single and batch reports
 """
 from __future__ import annotations
 
@@ -16,6 +17,7 @@ from ._shared import (
     SEVERITY_LABELS,
     format_precedent_full,
     format_precedents_line,
+    format_rule_source,
     format_severity_badge,
     format_table_rows,
     render_violations_table_html,
@@ -32,7 +34,11 @@ from .export import (
     format_html_report,
     format_markdown_report,
     format_plain_text_report,
-    format_telegram_chunks,
+)
+from .passport import (
+    PassportMeta,
+    render_passport_html,
+    render_passport_pdf,
 )
 
 __all__ = [
@@ -40,6 +46,7 @@ __all__ = [
     "DRUG_CLASS_LABELS",
     "DiffToken",
     "FRAME_LABELS",
+    "PassportMeta",
     "RULE_ARTICLE_REFS",
     "RULE_LABELS",
     "SEVERITY_BADGE",
@@ -51,9 +58,11 @@ __all__ = [
     "format_plain_text_report",
     "format_precedent_full",
     "format_precedents_line",
+    "format_rule_source",
     "format_severity_badge",
     "format_table_rows",
-    "format_telegram_chunks",
+    "render_passport_html",
+    "render_passport_pdf",
     "render_violations_table_html",
     "score_badge",
     "severity_emoji",

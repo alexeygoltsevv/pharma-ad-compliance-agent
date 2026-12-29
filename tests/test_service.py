@@ -12,12 +12,17 @@ from pharma_ad_compliance.agents import _llm, parser_agent
 from pharma_ad_compliance.agents.editor_agent import DEFAULT_FRAMES
 from pharma_ad_compliance.agents.parser_agent import ParserInputError
 from pharma_ad_compliance.schemas import (
+    BatchComplianceReport,
+    BatchItemReport,
     ComplianceReport,
     Creative,
+    DocxCreative,
     DrugClass,
     ImageCreative,
     PdfCreative,
     PipelineEvent,
+    PptxCreative,
+    ProductContext,
     RewriteScore,
     RewriteVariant,
     RuleId,
@@ -390,3 +395,95 @@ def test_approve_saves_report_and_returns_path_and_count(
     assert saved_path.parent == approved_dir
     assert count == 1
     assert service.health().approved_reports_count == 1
+
+
+async def test_check_bytes_supports_docx_and_pptx(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    temp_calls = _spy_managed_temp_file(monkeypatch)
+    seen: list[Creative] = []
+
+    async def fake_run(creative: Creative, **_kwargs: Any) -> ComplianceReport:
+        seen.append(creative)
+        return _sample_report(source_kind=creative.kind)
+
+    monkeypatch.setattr(pipeline, "run_compliance", fake_run)
+    service = ComplianceService()
+
+    r_docx = await service.check_bytes(b"PK-docx", filename="press.docx", kind="docx")
+    assert r_docx.report.source_kind == "docx"
+    assert isinstance(seen[0], DocxCreative)
+
+    r_pptx = await service.check_bytes(b"PK-pptx", filename="deck", kind="pptx")
+    assert r_pptx.report.source_kind == "pptx"
+    assert isinstance(seen[1], PptxCreative)
+    assert all(not path.exists() for _, _, path in temp_calls)
+
+    with pytest.raises(ParserInputError):
+        await service.check_bytes(b"abc", filename="wrong.pdf", kind="docx")
+    with pytest.raises(ParserInputError):
+        await service.check_bytes(b"abc", filename="wrong.docx", kind="pptx")
+
+
+async def test_check_text_forwards_product_context_retriever_and_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    async def fake_run(creative: Creative, **kwargs: Any) -> ComplianceReport:
+        captured["kwargs"] = kwargs
+        return _sample_report(creative_id=creative.creative_id)
+
+    monkeypatch.setattr(pipeline, "run_compliance", fake_run)
+    ctx = ProductContext(name="ТераФарм", drug_class=DrugClass.OTC, stopwords=("панацея",))
+    sentinel_retriever = object()
+    sentinel_scope = object()
+
+    service = ComplianceService()
+    await service.check_text(
+        "Корректный текст.",
+        product_context=ctx,
+        retriever=sentinel_retriever,  # type: ignore[arg-type]
+        tenant_scope=sentinel_scope,  # type: ignore[arg-type]
+    )
+
+    assert captured["kwargs"]["product_context"] is ctx
+    assert captured["kwargs"]["retriever"] is sentinel_retriever
+    assert captured["kwargs"]["tenant_scope"] is sentinel_scope
+
+
+async def test_check_batch_validates_and_delegates_to_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    async def fake_batch(items: list[tuple[str, bytes]], **kwargs: Any) -> BatchComplianceReport:
+        captured["items"] = items
+        captured["kwargs"] = kwargs
+        return BatchComplianceReport(
+            batch_id=kwargs.get("batch_id"),
+            items=tuple(
+                BatchItemReport(filename=name, image_size=(100, 100), report=_sample_report())
+                for name, _ in items
+            ),
+        )
+
+    monkeypatch.setattr(pipeline, "run_batch_compliance", fake_batch)
+    service = ComplianceService()
+    ctx = ProductContext(name="ТераФарм", drug_class=DrugClass.OTC)
+
+    result = await service.check_batch(
+        [("a.png", b"\x89PNG-1"), ("b.png", b"\x89PNG-2")],
+        batch_id="batch-1",
+        variants=2,
+        product_context=ctx,
+    )
+    assert isinstance(result, BatchComplianceReport)
+    assert result.batch_id == "batch-1"
+    assert len(captured["items"]) == 2
+    assert captured["kwargs"]["rewrite_frames"] == DEFAULT_FRAMES[:2]
+    assert captured["kwargs"]["product_context"] is ctx
+
+    with pytest.raises(ParserInputError):
+        await service.check_batch([])
+

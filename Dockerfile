@@ -4,12 +4,19 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
+# Cyrillic-capable TTF fonts for «Паспорт пре-чека» PDF rendering (PyMuPDF Story).
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends fonts-dejavu-core && \
+    rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 COPY requirements.lock pyproject.toml README.md ./
 RUN pip install --no-cache-dir -r requirements.lock
 
 COPY src ./src
+COPY alembic.ini ./
+COPY alembic ./alembic
 COPY case_law ./case_law
 COPY docs ./docs
 

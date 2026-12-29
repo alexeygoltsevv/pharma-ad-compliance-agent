@@ -109,6 +109,8 @@ async def recheck_rewrite(
     drug_class: DrugClass,
     original_violations: list[Violation],
     user_feedback: list[str] | None = None,
+    skip_erir: bool = False,
+    skip_disclaimer: bool = False,
 ) -> list[Violation]:
     """Run a single batched compliance recheck on one rewrite variant."""
     if drug_class == DrugClass.BAD:
@@ -117,6 +119,12 @@ async def recheck_rewrite(
             "НЕ требуется (ст. 25, не ст. 24 ФЗ-38) — пропускай его и не отмечай "
             "отсутствие предупреждения как нарушение."
         )
+    elif skip_disclaimer:
+        disclaimer_note = (
+            "Дисклеймер: для текстового режима правило ART24_P5_MANDATORY_DISCLAIMER "
+            "НЕ проверяется — пропускай его и не отмечай отсутствие предупреждения "
+            "о противопоказаниях как нарушение."
+        )
     else:
         disclaimer_note = (
             "Дисклеймер: обязательно проверь правило ART24_P5_MANDATORY_DISCLAIMER "
@@ -124,9 +132,17 @@ async def recheck_rewrite(
             "«...с врачом»)."
         )
 
+    erir_note = (
+        "\nМаркировка/ЕРИР: для текстового режима правило ART18_1_ERIR "
+        "(пометка «Реклама», токен erid, реквизиты рекламодателя) НЕ проверяется — "
+        "не отмечай отсутствие маркировки и ЕРИР как нарушение."
+        if skip_erir
+        else ""
+    )
+
     user_prompt = (
         f"Категория препарата: {drug_class.value}\n"
-        f"{disclaimer_note}\n\n"
+        f"{disclaimer_note}{erir_note}\n\n"
         f"Исходные нарушения (проверь, что они устранены):\n"
         f"{_format_original_violations(original_violations)}\n\n"
         f"Переписанный текст креатива:\n---\n{text}\n---"
@@ -151,7 +167,9 @@ async def recheck_rewrite(
     violations: list[Violation] = []
     for item in result.violations:
         rule_id = _coerce_rule_id(item.rule_id)
-        if drug_class == DrugClass.BAD and rule_id == RuleId.ART24_P5_MANDATORY_DISCLAIMER:
+        if (drug_class == DrugClass.BAD or skip_disclaimer) and rule_id == RuleId.ART24_P5_MANDATORY_DISCLAIMER:
+            continue
+        if skip_erir and rule_id == RuleId.ART18_1_ERIR:
             continue
         violations.append(
             Violation(

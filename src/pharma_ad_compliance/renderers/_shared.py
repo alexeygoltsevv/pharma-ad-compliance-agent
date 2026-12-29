@@ -1,7 +1,7 @@
 """Pure-Python helpers shared across report renderers and export formatters.
 
 Kept UI-framework-free so they can be unit-tested cleanly and reused by the
-FastAPI Web UI, CLI, and Telegram bot.
+FastAPI Web UI and CLI.
 """
 from __future__ import annotations
 
@@ -10,7 +10,9 @@ from html import escape
 from pharma_ad_compliance.schemas import (
     CaseRef,
     ComplianceReport,
+    DrugClass,
     RewriteScore,
+    RuleId,
     Severity,
     Violation,
 )
@@ -24,6 +26,12 @@ RULE_LABELS: dict[str, str] = {
     "ART24_P4_DOCTOR_RECOMMENDATION": "Псевдо-рекомендация врача / фармацевта",
     "ART24_P5_MANDATORY_DISCLAIMER": "Отсутствует обязательное предупреждение",
     "ART24_OTHER": "Прочие нарушения ст. 24",
+    "OHLP_MISMATCH": "Расхождение с ОХЛП / ИМП",
+    "BRAND_STOPWORD": "Запрещённое стоп-слово бренда",
+    "ART5_COMPARISON": "Некорректное сравнение / превосходство",
+    "ART25_BAD": "Нарушение требований к рекламе БАД",
+    "ART18_1_ERIR": "Отсутствует маркировка рекламы / ЕРИР",
+    "ART24_DISCLAIMER_AREA": "Недостаточная площадь / контраст предупреждения",
 }
 
 RULE_ARTICLE_REFS: dict[str, str] = {
@@ -33,6 +41,12 @@ RULE_ARTICLE_REFS: dict[str, str] = {
     "ART24_P4_DOCTOR_RECOMMENDATION": "ст. 24 ч. 1 п. 4",
     "ART24_P5_MANDATORY_DISCLAIMER": "ст. 24 ч. 7",
     "ART24_OTHER": "ст. 24 (различные подпункты)",
+    "OHLP_MISMATCH": "ст. 24 ч. 6 (ОХЛП / ИМП)",
+    "BRAND_STOPWORD": "редполитика бренда (MLR)",
+    "ART5_COMPARISON": "ст. 5 ч. 2 п. 1, ч. 3 п. 1",
+    "ART25_BAD": "ст. 25 ч. 1",
+    "ART18_1_ERIR": "ст. 18.1",
+    "ART24_DISCLAIMER_AREA": "ст. 24 ч. 7 (площадь ≥ 5%)",
 }
 
 SEVERITY_LABELS: dict[Severity, tuple[str, str]] = {
@@ -150,6 +164,27 @@ def sort_violations_by_priority(report: ComplianceReport) -> list[Violation]:
     return sorted(report.violations, key=lambda v: v.severity.rank)
 
 
+def format_rule_source(
+    rule_id: RuleId | str,
+    drug_class: DrugClass | str | None = None,
+) -> str:
+    """Format the statutory or internal policy source label for a violation rule."""
+    rule_key = rule_id.value if isinstance(rule_id, RuleId) else str(rule_id)
+    drug_key = (
+        drug_class.value
+        if isinstance(drug_class, DrugClass)
+        else (str(drug_class) if drug_class is not None else "")
+    )
+    if rule_key == RuleId.BRAND_STOPWORD.value:
+        return "редполитика бренда (MLR)"
+    if rule_key == RuleId.ART24_DISCLAIMER_AREA.value and drug_key == DrugClass.BAD.value:
+        return "ст. 25 ч. 1.1 (площадь ≥ 10%) ФЗ-38"
+    article_ref = RULE_ARTICLE_REFS.get(rule_key, "")
+    if not article_ref:
+        return ""
+    return f"{article_ref} ФЗ-38"
+
+
 def format_table_rows(
     report: ComplianceReport,
     *,
@@ -164,9 +199,11 @@ def format_table_rows(
     """
     rows: list[dict[str, str]] = []
     for v in sort_violations_by_priority(report):
+        source_label = format_rule_source(v.rule_id, report.drug_class)
+        source_line = f"📖 {source_label}" if source_label else ""
         comment_parts = [
             f"{SEVERITY_BADGE[v.severity]} {RULE_LABELS.get(v.rule_id.value, v.rule_id.value)}",
-            f"📖 {RULE_ARTICLE_REFS.get(v.rule_id.value, '')} ФЗ-38",
+            source_line,
             v.explanation,
         ]
         if include_intent and v.intent_hypothesis:

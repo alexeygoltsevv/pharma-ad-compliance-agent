@@ -1,4 +1,4 @@
-.PHONY: install install-locked lock lint typecheck test coverage eval audit demo demo-static serve docker-up docker-down clean
+.PHONY: install install-locked lock lint typecheck test coverage eval migrate audit demo demo-static serve docker-up docker-down clean
 
 PY := .venv/bin/python
 PIP := .venv/bin/pip
@@ -20,7 +20,7 @@ lock:
 	$(PIP) freeze --exclude-editable > requirements.lock
 
 lint:
-	$(PY) -m ruff check src/ tests/
+	$(PY) -m ruff check src/ tests/ alembic/
 
 typecheck:
 	$(PY) -m mypy src/
@@ -28,14 +28,17 @@ typecheck:
 test:
 	$(PY) -m pytest -m "not llm"
 
+migrate:
+	$(PY) -m alembic upgrade head
+
 # Coverage gates currently informational only — baseline is ~25% and we ratchet
 # in a separate PR. HTML report lands in htmlcov/index.html.
 coverage:
 	$(PY) -m pytest -m "not llm" --cov=src --cov-report=term-missing --cov-report=html
 
 # Regression eval over case_law/regression_dataset/ (real LLM calls; requires
-# GEMINI_API_KEY or Vertex ADC). NOT a CI target — GitHub runners have no LLM
-# credentials configured.
+# PHARMA_AD_LLM_BASE_URL / PHARMA_AD_LLM_API_KEY). NOT a CI target — GitHub
+# runners have no RF/on-prem LLM endpoint configured.
 eval:
 	$(PY) -m pharma_ad_compliance.cli eval
 
