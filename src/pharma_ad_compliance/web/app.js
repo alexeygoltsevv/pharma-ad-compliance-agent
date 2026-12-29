@@ -1,4 +1,4 @@
-/* ФармКомплаенс — Zero-Build Offline Web UI (no CDN, strict DOM nodes only) */
+/* Комплаенс рекламы ЛС — Zero-Build Offline Web UI (no CDN, strict DOM nodes only) */
 
 const MAX_FILE_BYTES = 20 * 1024 * 1024; // 20 МБ
 const MAX_BATCH_FILES = 20;
@@ -39,6 +39,24 @@ const RULE_ARTICLE_REFS = {
   ART24_DISCLAIMER_AREA: "ст. 24 ч. 7 (площадь ≥ 5%)",
 };
 
+const CHECKER_LABELS = {
+  art24_p1_minors: "Обращение к несовершеннолетним (ст. 24)",
+  art24_p2_specific_cases: "Случаи излечения (ст. 24)",
+  art24_p3_no_side_effects: "Гарантии безопасности (ст. 24)",
+  art24_p4_doctor_recommendation: "Рекомендации врачей (ст. 24)",
+  art24_p5_mandatory_disclaimer: "Обязательное предупреждение (ст. 24)",
+  art24_other: "Прочие нормы ст. 24 ФЗ-38",
+  art5_comparisons: "Сравнения и превосходство (ст. 5)",
+  art25_supplements: "Правила рекламы БАД (ст. 25)",
+  art18_1_erir: "Маркировка рекламы / ЕРИР (ст. 18.1)",
+  ohlp_matcher: "Сверка с ОХЛП и стоп-словами",
+  banner_geometry: "Площадь и контраст дисклеймера",
+};
+
+function formatCheckerName(slug) {
+  return CHECKER_LABELS[slug] || slug;
+}
+
 const ROLE_LEVEL = {
   author: 1,
   reviewer: 2,
@@ -60,7 +78,7 @@ const DRUG_CLASS_LABELS = {
 
 const SOURCE_KIND_LABELS = {
   text: "Текст",
-  image: "Баннер (Vision OCR)",
+  image: "Баннер (распознавание текста)",
   url: "Ссылка",
   pdf: "PDF-документ",
   docx: "DOCX-документ",
@@ -69,9 +87,9 @@ const SOURCE_KIND_LABELS = {
 };
 
 const FRAME_LABELS = {
-  mechanism: "Mechanism (механизм)",
-  jtbd: "JTBD (ситуация)",
-  benefit: "Benefit (результат)",
+  mechanism: "Механизм действия",
+  jtbd: "Сценарий применения",
+  benefit: "Польза для пациента",
 };
 
 const SEVERITY_META = {
@@ -83,7 +101,7 @@ const SEVERITY_META = {
 const SCORE_CRITERIA = [
   { key: "concreteness", label: "Конкретность" },
   { key: "mechanism", label: "Механизм" },
-  { key: "jtbd", label: "JTBD" },
+  { key: "jtbd", label: "Сценарий" },
   { key: "voice_and_structure", label: "Структура" },
   { key: "register", label: "Тональность" },
 ];
@@ -336,7 +354,7 @@ function formatVerdict(report) {
   }
   if (failed.length > 0 || contrastMissing) {
     const reasons = [];
-    if (failed.length > 0) reasons.push(`сбой чекеров: ${failed.join(", ")}`);
+    if (failed.length > 0) reasons.push(`не сработали проверки: ${failed.map(formatCheckerName).join(", ")}`);
     if (contrastMissing) reasons.push("контрастность дисклеймера не измерена");
     return {
       tone: "warn",
@@ -393,7 +411,7 @@ function formatPlainTextReport(report, feedback = []) {
     out.push("ЧАСТИЧНЫЙ РЕЗУЛЬТАТ");
     out.push("-".repeat(60));
     if (failed.length > 0) {
-      out.push(`Не удалось выполнить чекеры: ${failed.join(", ")}. Повторите проверку для полноты.`);
+      out.push(`Не удалось выполнить проверки: ${failed.map(formatCheckerName).join(", ")}. Повторите проверку для полноты.`);
     }
     if (hasContrastUnavailable(report)) {
       out.push("Не удалось прочитать изображение баннера для измерения контрастности дисклеймера.");
@@ -419,18 +437,18 @@ function formatPlainTextReport(report, feedback = []) {
 
   const variants = Array.isArray(report?.rewrite_variants) ? report.rewrite_variants : [];
   if (variants.length > 0) {
-    out.push("COMPLIANT-ПЕРЕПИСАННЫЕ ВАРИАНТЫ");
+    out.push("БЕЗОПАСНЫЕ ВАРИАНТЫ ФОРМУЛИРОВОК");
     out.push("-".repeat(60));
     variants.forEach((variant, idx) => {
       const frameLabel = FRAME_LABELS[variant.frame] || variant.frame;
       const scoreText = variant.quality_score ? `${variant.quality_score.total}/100` : "—/100";
       out.push(`${idx + 1}. ${frameLabel} · ${scoreText}`);
-      out.push(variant.compliance_passed ? "   Статус: прошёл compliance-проверку" : `   Статус: остаточных нарушений ${variant.recheck_violations?.length || 0}`);
+      out.push(variant.compliance_passed ? "   Статус: соответствует требованиям ФЗ-38" : `   Статус: остаточных нарушений ${variant.recheck_violations?.length || 0}`);
       out.push(variant.text);
       out.push("");
     });
   } else if (report?.rewritten_text) {
-    out.push("COMPLIANT-ПЕРЕПИСАННЫЙ ВАРИАНТ", "-".repeat(60), report.rewritten_text, "");
+    out.push("БЕЗОПАСНЫЙ ВАРИАНТ ФОРМУЛИРОВКИ", "-".repeat(60), report.rewritten_text, "");
   }
 
   if (feedback.length > 0) {
@@ -564,7 +582,7 @@ const state = {
   runStartedAt: 0,
   stepStates: {},
   checkersDone: 0,
-  checkersTotal: 6,
+  checkersTotal: 9,
   checkersHadFailure: false,
   kbCount: 0,
   healthMode: "loading",
@@ -2232,12 +2250,13 @@ function buildFormData(descriptor, feedbackList) {
 }
 
 // ─── Live SSE Progress Stepper ──────────────────────────────────────────────
-function resetProgressStepper(includeRewrite) {
+function resetProgressStepper(includeRewrite, mode = state.mode) {
+  const expectedTotal = mode === "text" ? 7 : 9;
   state.stepStates = {};
   state.checkersDone = 0;
-  state.checkersTotal = 6;
+  state.checkersTotal = expectedTotal;
   state.checkersHadFailure = false;
-  dom.checkersCounter.textContent = "0/6";
+  dom.checkersCounter.textContent = `0/${expectedTotal}`;
   dom.progressCard.classList.remove("is-complete");
   dom.progressStageLabel.textContent = "Запуск анализа…";
   dom.progressSubMessage.textContent = "Подключение к потоку проверки";
@@ -2315,7 +2334,7 @@ function handleProgressEvent(evt, includeRewrite) {
   } else if (stage === "aggregator" && typeof detail.violations_count === "number") {
     dom.progressSubMessage.textContent = `Найдено нарушений: ${detail.violations_count}`;
   } else if (stage === "verify_and_score" && typeof detail.completed === "number" && typeof detail.total === "number") {
-    dom.progressSubMessage.textContent = `Проверено и оценено задач: ${detail.completed}/${detail.total}`;
+    dom.progressSubMessage.textContent = `Проверено и оценено: ${detail.completed}/${detail.total}`;
   } else if (evt.status === "started") {
     dom.progressSubMessage.textContent = "Обработка этапа…";
   }
@@ -2369,7 +2388,7 @@ async function executeBatchCheck(descriptor, feedbackList = []) {
   dom.stageStepper.hidden = true;
   dom.progressCard.classList.remove("is-complete");
   dom.progressStageLabel.textContent = `Пакетная проверка (${descriptor.files.length} банн.)…`;
-  dom.progressSubMessage.textContent = "Vision OCR, геометрия дисклеймера и правила ФЗ-38";
+  dom.progressSubMessage.textContent = "Распознавание текста, размер предупреждения и правила ФЗ-38";
   setProgressBar(35);
   dom.progressCard.hidden = false;
   dom.emptyState.hidden = true;
@@ -2522,7 +2541,7 @@ async function executeCheck(descriptor, feedbackList = [], { onFailureRollback =
   updateRunButtonState();
 
   dom.stageStepper.hidden = false;
-  resetProgressStepper(descriptor.includeRewrite);
+  resetProgressStepper(descriptor.includeRewrite, descriptor.mode);
   dom.progressCard.hidden = false;
   dom.emptyState.hidden = true;
   dom.progressCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -2872,7 +2891,7 @@ function renderBatchView(entry) {
     dom.batchIncompleteText.textContent = incompleteItems.map((it) => {
       const reasons = [];
       const fc = getFailedCheckers(it.report);
-      if (fc.length > 0) reasons.push(`сбой: ${fc.join(", ")}`);
+      if (fc.length > 0) reasons.push(`сбой: ${fc.map(formatCheckerName).join(", ")}`);
       if (hasContrastUnavailable(it.report)) reasons.push("контраст не измерен");
       return `${it.filename} (${reasons.join("; ")})`;
     }).join(" · ");
@@ -2927,7 +2946,7 @@ function renderBatchView(entry) {
       noteParts.push(RULE_LABELS[v.rule_id] || v.rule_id);
       if (noteParts.length >= 2) break;
     }
-    if (getFailedCheckers(rep).length > 0) noteParts.push(`Сбой: ${getFailedCheckers(rep).join(", ")}`);
+    if (getFailedCheckers(rep).length > 0) noteParts.push(`Сбой: ${getFailedCheckers(rep).map(formatCheckerName).join(", ")}`);
     if (hasContrastUnavailable(rep)) noteParts.push("Контраст не измерен");
 
     const openBtn = el("button", {
@@ -3130,7 +3149,7 @@ function renderActiveEntry() {
   }
   if (report.source_kind === "pdf" && report.metadata?.ocr_pages) {
     dom.verdictMeta.appendChild(
-      el("span", { className: "verdict-chip", text: `Vision OCR: стр. ${report.metadata.ocr_pages}` }),
+      el("span", { className: "verdict-chip", text: `Распознано страниц: ${report.metadata.ocr_pages}` }),
     );
   }
 
@@ -3183,11 +3202,11 @@ function renderActiveEntry() {
     clearNode(dom.partialAlertText);
     if (failed.length > 0) {
       dom.partialAlertText.appendChild(
-        document.createTextNode("Не удалось выполнить следующие чекеры: "),
+        document.createTextNode("Не удалось выполнить следующие проверки: "),
       );
       failed.forEach((name, idx) => {
         if (idx > 0) dom.partialAlertText.appendChild(document.createTextNode(", "));
-        dom.partialAlertText.appendChild(el("code", { text: name }));
+        dom.partialAlertText.appendChild(el("strong", { text: formatCheckerName(name) }));
       });
       dom.partialAlertText.appendChild(document.createTextNode(". "));
     }
@@ -3243,8 +3262,8 @@ function renderAnnotatedSource(report, segments) {
   if (report.source_kind === "url" && report.metadata?.truncated === "true") {
     dom.annotatedMetaNote.hidden = false;
     dom.annotatedMetaNote.textContent =
-      `Лендинг обрезан до ${report.metadata.truncated_to || "?"} из ${report.metadata.original_length || "?"} символов. ` +
-      "Для проверки футера или FAQ скопируйте раздел отдельно в режим «Текст».";
+      `Страница обрезана до ${report.metadata.truncated_to || "?"} из ${report.metadata.original_length || "?"} символов. ` +
+      "Для проверки нижней части страницы или частых вопросов скопируйте раздел отдельно во вкладку «Текст».";
   } else {
     dom.annotatedMetaNote.hidden = true;
   }
@@ -3326,7 +3345,7 @@ function buildViolationsTable(
           document.createTextNode(v.quote ? `«${v.quote}»` : "(отсутствует в креативе)"),
         ]),
         el("div", { className: "v-fix-box" }, [
-          el("span", { className: "v-box-kicker", text: "Compliant-правка" }),
+          el("span", { className: "v-box-kicker", text: "Рекомендуемая правка" }),
           document.createTextNode(v.suggested_fix || "—"),
         ]),
       ]),
@@ -3410,14 +3429,14 @@ function renderLegalPersona(entry) {
       el("div", { className: "sev-pill-card sev-pill-card--crit" }, [
         el("div", null, [
           el("span", { className: "sev-pill-label", text: "Блокеры запуска" }),
-          el("span", { className: "sev-pill-sub", text: "CRITICAL · риск ФАС" }),
+          el("span", { className: "sev-pill-sub", text: "высокий риск штрафа ФАС" }),
         ]),
         el("span", { className: "sev-pill-num tabular", text: String(counts.CRITICAL) }),
       ]),
       el("div", { className: "sev-pill-card sev-pill-card--warn" }, [
         el("div", null, [
           el("span", { className: "sev-pill-label", text: "Рискованные" }),
-          el("span", { className: "sev-pill-sub", text: "WARNING · юр. проверка" }),
+          el("span", { className: "sev-pill-sub", text: "нужна юридическая оценка" }),
         ]),
         el("span", { className: "sev-pill-num tabular", text: String(counts.WARNING) }),
       ]),
@@ -3531,7 +3550,7 @@ function renderLegalPersona(entry) {
 
     const details = el("details", null, [
       el("summary", { className: "collapse-summary" }, [
-        el("span", { text: `Compliant-переписанные варианты (${countLabel}) — справочно` }),
+        el("span", { text: `Безопасные варианты формулировок (${countLabel}) — справочно` }),
         createSvgIcon([{ tag: "polyline", attrs: { points: "6 9 12 15 18 9" } }], 16),
       ]),
       body,
@@ -3545,7 +3564,7 @@ function renderScoreBreakdown(score) {
   if (!score || !score.breakdown) {
     return el("p", {
       className: "muted",
-      text: "Оценка качества недоступна (сбой scoring-пасса).",
+      text: "Оценка качества временно недоступна.",
     });
   }
   const grid = el("div", { className: "score-grid" });
@@ -3609,8 +3628,8 @@ function renderMarketerPersona(entry) {
   // 1. Rewrite Variants FIRST
   const variantsCard = el("section", { className: "surface-card" }, [
     el("div", { className: "section-head" }, [
-      el("h3", { className: "section-title", text: "Compliant-варианты переписки" }),
-      el("p", { className: "section-sub", text: "Выберите рамку под tone-of-voice бренда, сравните правки и скопируйте" }),
+      el("h3", { className: "section-title", text: "Безопасные варианты формулировок" }),
+      el("p", { className: "section-sub", text: "Выберите подачу под стиль бренда, сравните правки и скопируйте" }),
     ]),
   ]);
 
@@ -3657,7 +3676,7 @@ function renderMarketerPersona(entry) {
           el("span", {
             className: activeVariant.compliance_passed ? "badge badge--ok" : "badge badge--warning",
             text: activeVariant.compliance_passed
-              ? "Прошёл compliance-проверку"
+              ? "Соответствует ФЗ-38"
               : `Остаточных нарушений: ${activeVariant.recheck_violations?.length || 0}`,
           }),
         ]),
@@ -3719,7 +3738,7 @@ function renderMarketerPersona(entry) {
       if (Array.isArray(tokens) && tokens.length > 0) {
         card.appendChild(renderDiffTokens(tokens, activeVariant.text));
       } else {
-        card.appendChild(el("p", { className: "muted", text: "Дифф для этого варианта недоступен — показан итоговый текст." }));
+        card.appendChild(el("p", { className: "muted", text: "Сравнение с оригиналом недоступно — показан итоговый текст." }));
         card.appendChild(el("div", { className: "variant-text-box", text: activeVariant.text }));
       }
     } else {
@@ -3871,7 +3890,7 @@ function renderMarketerPersona(entry) {
       el("section", { className: "surface-card collapse-card" }, [
         el("details", null, [
           el("summary", { className: "collapse-summary" }, [
-            el("span", { text: "Задействованные нормы ФЗ-38 и MLR в этом отчёте" }),
+            el("span", { text: "Задействованные нормы ФЗ-38 и редполитики в этом отчёте" }),
             createSvgIcon([{ tag: "polyline", attrs: { points: "6 9 12 15 18 9" } }], 16),
           ]),
           el("div", { className: "collapse-body" }, [list]),

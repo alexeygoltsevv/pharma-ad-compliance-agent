@@ -625,3 +625,57 @@ async def test_run_compliance_records_banner_contrast_read_error_in_diagnostics(
     assert report.banner_geometry is not None
     assert report.banner_geometry.min_contrast_ratio is None
     assert report.diagnostics.get("banner_contrast_unavailable") is True
+
+
+async def test_run_compliance_skips_erir_and_disclaimer_checkers_for_text_mode_only(
+    monkeypatch,
+) -> None:
+    """Text mode omits art18_1_erir & art24_p5_mandatory_disclaimer; URL mode runs all."""
+    called_slugs: list[str] = []
+
+    async def fake_art24(_parsed, _drug_class, **_kwargs):
+        called_slugs.append("art24_other")
+        return []
+
+    fake_art24.__module__ = "pharma_ad_compliance.agents.rule_checkers.art24_other"
+    fake_art24.__qualname__ = "art24_other.check"
+
+    async def fake_erir(_parsed, _drug_class, **_kwargs):
+        called_slugs.append("art18_1_erir")
+        return []
+
+    fake_erir.__module__ = "pharma_ad_compliance.agents.rule_checkers.art18_1_erir"
+    fake_erir.__qualname__ = "art18_1_erir.check"
+
+    async def fake_disclaimer(_parsed, _drug_class, **_kwargs):
+        called_slugs.append("art24_p5_mandatory_disclaimer")
+        return []
+
+    fake_disclaimer.__module__ = (
+        "pharma_ad_compliance.agents.rule_checkers.art24_p5_mandatory_disclaimer"
+    )
+    fake_disclaimer.__qualname__ = "art24_p5_mandatory_disclaimer.check"
+
+    _install_base_stubs(monkeypatch, checkers=(fake_art24, fake_erir, fake_disclaimer))
+
+    await pipeline_mod.run_compliance(
+        TextCreative(text="Кагоцел подходит для всей семьи."),
+        include_rewrite=False,
+    )
+    assert called_slugs == ["art24_other"]
+
+    called_slugs.clear()
+
+    async def fake_parse_url(_creative):
+        return ParsedCreative(
+            source_kind="url",
+            extracted_text="Кагоцел — рекламный лендинг.",
+            metadata={"url": "https://example.ru/promo"},
+        )
+
+    monkeypatch.setattr(pipeline_mod.parser_agent, "parse", fake_parse_url)
+    await pipeline_mod.run_compliance(
+        TextCreative(text="ignored"),
+        include_rewrite=False,
+    )
+    assert called_slugs == ["art24_other", "art18_1_erir", "art24_p5_mandatory_disclaimer"]

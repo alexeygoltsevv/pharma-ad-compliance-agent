@@ -388,11 +388,28 @@ async def test_art18_1_erir_detects_missing_erid_and_reklama_marker(monkeypatch)
     assert any("erid" in v.explanation.lower() and v.severity == Severity.CRITICAL for v in violations_banner)
 
     valid_marked = ParsedCreative(
-        source_kind="text",
+        source_kind="url",
         extracted_text="Реклама. ООО «Фарма», ИНН 7701234567. erid: 2Vtzqv12345",
+        metadata={"url": "https://example.ru/promo?erid=2Vtzqv12345"},
     )
     violations_ok = await art18_1_erir.check(valid_marked, DrugClass.OTC)
     assert violations_ok == []
+
+
+async def test_art18_1_erir_skipped_for_plain_text_without_llm(monkeypatch):
+    """Plain text drafts (source_kind='text') must skip ERIR / ad marking completely."""
+    def _explode(*_args, **_kwargs):
+        raise AssertionError("LLM must not be called for source_kind='text' in art18_1_erir")
+
+    monkeypatch.setattr(
+        "pharma_ad_compliance.agents.rule_checkers._base._collect_text",
+        _explode,
+    )
+    plain_text = ParsedCreative(
+        source_kind="text",
+        extracted_text="Кагоцел подходит для всей семьи: взрослым и детям с 3 лет.",
+    )
+    assert await art18_1_erir.check(plain_text, DrugClass.OTC) == []
 
 
 async def test_art25_supplements_skipped_for_otc_and_active_for_bad(monkeypatch):

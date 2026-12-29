@@ -17,7 +17,7 @@ from ._base import check_rule
 
 RULE_ID = RuleId.ART18_1_ERIR
 
-_DIGITAL_SOURCES = frozenset({"url", "image", "text"})
+_DIGITAL_SOURCES = frozenset({"url", "image"})
 _REKLAMA_RE = re.compile(r"(?<!\w)реклама(?!\w)", re.IGNORECASE)
 _ERID_RE = re.compile(r"(?<!\w)erid\s*[:=№]?\s*([A-Za-z0-9_-]{6,})(?!\w)", re.IGNORECASE)
 _ADVERTISER_RE = re.compile(
@@ -41,6 +41,10 @@ FOCUS = """\
 - Некорректный или подозрительно неполный идентификатор `erid` (плейсхолдер типа
   `erid: XXXXX`, `erid: test`, `erid: 123456`).
 - Скрытый/неявный рекламодатель или подмена сведений о рекламодателе.
+
+СТРОГОЕ ОГРАНИЧЕНИЕ: проверяй ТОЛЬКО маркировку рекламы и ЕРИР (ст. 18.1 ФЗ-38).
+НЕ отмечай нарушения ст. 24 ФЗ-38 (гарантии безопасности, показания, дисклеймер о
+противопоказаниях, рекомендации врачей и т.п.) — их проверяют отдельные правила.
 
 Если маркировка корректна (есть «Реклама», сведения о рекламодателе и валидный `erid`) —
 верни пустой список violations.
@@ -121,6 +125,10 @@ async def check(
     user_feedback: list[str] | None = None,
     rag_context: str | None = None,
 ) -> list[Violation]:
+    # В режиме черновика текста («Текст») маркировка интернет-рекламы и токен ЕРИР
+    # не применяются — они добавляются только при финальном размещении (баннер / URL).
+    if parsed.source_kind == "text":
+        return []
     violations = _deterministic_erir_checks(parsed)
     llm_violations = await check_rule(
         parsed=parsed,

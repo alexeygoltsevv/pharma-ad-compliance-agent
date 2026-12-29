@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>ФармКомплаенс — Проверка рекламы по ФЗ-38</title>
+  <title>Комплаенс рекламы ЛС — Проверка по ФЗ-38</title>
   <link rel="stylesheet" href="/assets/styles.css">
   <script>
     (function () {
@@ -29,7 +29,7 @@
         id="home-logo-btn"
         class="topbar-logo"
         title="На главный экран проверки"
-      >ФармКомплаенс</button>
+      >Комплаенс рекламы ЛС</button>
 
       <nav class="topbar-nav" aria-label="Второстепенные разделы">
         <button
@@ -107,7 +107,7 @@
 
         <div id="system-popover" class="popover-card" role="region" aria-label="Сведения о системе" hidden>
           <div class="popover-head">
-            <strong>ФармКомплаенс</strong>
+            <strong>Комплаенс рекламы ЛС</strong>
             <span id="app-version" class="meta-chip">v—</span>
           </div>
           <p class="popover-desc">
@@ -219,7 +219,7 @@
     <section id="input-section" class="hero-stage" aria-labelledby="input-heading">
       <div class="hero-inner">
         <div class="hero-brand">
-          <h1 id="input-heading" class="hero-wordmark">ФармКомплаенс</h1>
+          <h1 id="input-heading" class="hero-wordmark">Комплаенс рекламы ЛС</h1>
           <p class="hero-tagline">
             Проверка рекламных текстов, баннеров и презентаций ЛС и БАД по ФЗ-38 и ОХЛП — с разбором рисков ФАС и готовыми правками.
           </p>
@@ -269,7 +269,7 @@
                   </svg>
                   <div class="ya-dropzone-copy">
                     <strong>Перетащите баннер сюда или нажмите для выбора</strong>
-                    <span>PNG, JPG, WEBP, GIF · до 20 МБ · OCR и проверка площади/контраста дисклеймера</span>
+                    <span>PNG, JPG, WEBP, GIF · до 20 МБ · распознавание текста, размер и контраст предупреждения</span>
                   </div>
                 </div>
 
@@ -431,27 +431,27 @@
         <ol id="stage-stepper" class="stage-stepper">
           <li class="stage-pill" data-stage="parser">
             <span class="stage-idx">1</span>
-            <span class="stage-name">Парсинг</span>
+            <span class="stage-name">Разбор текста</span>
           </li>
           <li class="stage-pill" data-stage="classifier">
             <span class="stage-idx">2</span>
-            <span class="stage-name">Классификация</span>
+            <span class="stage-name">Категория</span>
           </li>
           <li class="stage-pill" data-stage="checkers">
             <span class="stage-idx">3</span>
-            <span class="stage-name">Чекеры (<span id="checkers-counter" class="tabular">0/6</span>)</span>
+            <span class="stage-name">Правила ФЗ-38 (<span id="checkers-counter" class="tabular">0/7</span>)</span>
           </li>
           <li class="stage-pill" data-stage="precedents">
             <span class="stage-idx">4</span>
-            <span class="stage-name">Прецеденты</span>
+            <span class="stage-name">Практика ФАС</span>
           </li>
           <li class="stage-pill" data-stage="editor">
             <span class="stage-idx">5</span>
-            <span class="stage-name">Переписка</span>
+            <span class="stage-name">Варианты правок</span>
           </li>
           <li class="stage-pill" data-stage="verify_and_score">
             <span class="stage-idx">6</span>
-            <span class="stage-name">Проверка и оценка</span>
+            <span class="stage-name">Финальная проверка</span>
           </li>
         </ol>
       </div>
@@ -528,7 +528,7 @@
 
         <section class="surface-card action-bar" aria-label="Действия с пакетным отчётом">
           <div class="waiver-box">
-            <label for="batch-waiver-note-input" class="field-label">Примечание об исключении (Waiver) для Паспорта пакета</label>
+            <label for="batch-waiver-note-input" class="field-label">Особое мнение / комментарий для Паспорта пакета</label>
             <textarea
               id="batch-waiver-note-input"
               class="field-textarea field-textarea--sm"
@@ -638,13 +638,13 @@
             <section class="surface-card action-bar" aria-label="Действия с отчётом">
               <details class="waiver-details">
                 <summary class="collapse-summary collapse-summary--subtle">
-                  <span>Примечание об исключении (Waiver) для Паспорта</span>
+                  <span>Особое мнение / комментарий для Паспорта</span>
                   <svg class="chevron" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <polyline points="6 9 12 15 18 9"></polyline>
                   </svg>
                 </summary>
                 <div class="waiver-box">
-                  <label for="waiver-note-input" class="sr-only">Примечание об исключении (Waiver)</label>
+                  <label for="waiver-note-input" class="sr-only">Особое мнение / комментарий для Паспорта</label>
                   <textarea
                     id="waiver-note-input"
                     class="field-textarea field-textarea--sm"
@@ -710,8 +710,8 @@
                   <span id="refine-iter-badge" class="meta-chip">Итерация №2</span>
                 </div>
                 <p class="muted">
-                  Уточните контекст для чекеров и редактора — например, что дисклеймер
-                  находится в футере или какой tone-of-voice сохранить.
+                  Уточните контекст — например, что предупреждение вынесено в подвал страницы
+                  или какую тональность текста нужно сохранить.
                 </p>
                 <label for="refine-textarea" class="sr-only">Комментарий для доработки</label>
                 <textarea
@@ -830,7 +830,7 @@
   <dialog id="ref-dialog" class="modal-dialog modal-dialog--wide" aria-labelledby="ref-dialog-title">
     <div class="modal-content">
       <div class="modal-head">
-        <h2 id="ref-dialog-title">Справочник норм ФЗ-38 и MLR</h2>
+        <h2 id="ref-dialog-title">Справочник норм ФЗ-38 и редполитики</h2>
         <button type="button" id="ref-close-btn" class="icon-btn icon-btn--ghost" aria-label="Закрыть справочник">×</button>
       </div>
       <div class="ref-classes-bar">
@@ -845,10 +845,10 @@
   <!-- RBAC Login Modal -->
   <dialog id="login-dialog" class="modal-dialog login-dialog" aria-labelledby="login-dialog-title">
     <form id="login-form" class="modal-content">
-      <div class="login-brand">ФармКомплаенс</div>
+      <div class="login-brand">Комплаенс рекламы ЛС</div>
       <h2 id="login-dialog-title" class="login-heading">Вход в корпоративный кабинет</h2>
       <p class="muted">
-        Токен сессии хранится только в текущей вкладке браузера (<code>sessionStorage</code>).
+        Сессия активна только в текущей вкладке браузера и сбрасывается после её закрытия.
       </p>
       <div id="login-error" class="alert alert-error alert--compact" role="alert" hidden></div>
       <label for="login-email" class="field-label">Email</label>

@@ -9,8 +9,8 @@ from pharma_ad_compliance.agents.rule_checkers import ALL_CHECKERS, art24_p5_man
 from pharma_ad_compliance.schemas import DrugClass, ParsedCreative
 
 
-def _parsed(text: str = "Любой текст") -> ParsedCreative:
-    return ParsedCreative(source_kind="text", extracted_text=text)
+def _parsed(text: str = "Любой текст", source_kind: str = "image") -> ParsedCreative:
+    return ParsedCreative(source_kind=source_kind, extracted_text=text)  # type: ignore[arg-type]
 
 
 async def test_art24_p5_skipped_for_bad_without_llm_call(monkeypatch):
@@ -22,8 +22,21 @@ async def test_art24_p5_skipped_for_bad_without_llm_call(monkeypatch):
         "pharma_ad_compliance.agents.rule_checkers._base._collect_text",
         _explode,
     )
-    out = await art24_p5_mandatory_disclaimer.check(_parsed(), DrugClass.BAD)
+    out = await art24_p5_mandatory_disclaimer.check(_parsed(source_kind="image"), DrugClass.BAD)
     assert out == []
+
+
+async def test_art24_p5_skipped_for_plain_text_without_llm_call(monkeypatch):
+    """Plain text drafts (source_kind='text') short-circuit mandatory disclaimer check."""
+    def _explode(*_args, **_kwargs):
+        raise AssertionError("LLM was called for plain text — disclaimer checker should short-circuit")
+
+    monkeypatch.setattr(
+        "pharma_ad_compliance.agents.rule_checkers._base._collect_text",
+        _explode,
+    )
+    assert await art24_p5_mandatory_disclaimer.check(_parsed(source_kind="text"), DrugClass.OTC) == []
+    assert await art24_p5_mandatory_disclaimer.check(_parsed(source_kind="text"), DrugClass.RX) == []
 
 
 @pytest.mark.parametrize("checker", list(ALL_CHECKERS))

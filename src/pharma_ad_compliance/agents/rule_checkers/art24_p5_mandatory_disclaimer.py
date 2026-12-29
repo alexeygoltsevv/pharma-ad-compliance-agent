@@ -47,7 +47,9 @@ async def check(
     user_feedback: list[str] | None = None,
     rag_context: str | None = None,
 ) -> list[Violation]:
-    if drug_class == DrugClass.BAD:
+    # Для БАД применяется ст. 25 (не ст. 24 ч. 7), а для черновика текста («Текст»)
+    # предупреждение добавляется на этапе вёрстки макета/размещения.
+    if drug_class == DrugClass.BAD or parsed.source_kind == "text":
         return []
     return await check_rule(
         parsed=parsed,

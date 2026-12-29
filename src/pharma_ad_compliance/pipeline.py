@@ -52,6 +52,37 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_CHECKER_LABELS_RU: dict[str, str] = {
+    "art24_p1_minors": "обращение к несовершеннолетним (ст. 24)",
+    "art24_p2_specific_cases": "случаи излечения (ст. 24)",
+    "art24_p3_no_side_effects": "гарантии безопасности (ст. 24)",
+    "art24_p4_doctor_recommendation": "рекомендации врачей (ст. 24)",
+    "art24_p5_mandatory_disclaimer": "обязательное предупреждение (ст. 24)",
+    "art24_other": "прочие нормы ст. 24 ФЗ-38",
+    "art5_comparisons": "сравнения и превосходство (ст. 5)",
+    "art25_supplements": "правила рекламы БАД (ст. 25)",
+    "art18_1_erir": "маркировка рекламы / ЕРИР (ст. 18.1)",
+    "ohlp_matcher": "сверка с ОХЛП и стоп-словами",
+    "banner_geometry": "площадь и контраст дисклеймера",
+}
+
+_FRAME_LABELS_RU: dict[str, str] = {
+    "mechanism": "«Механизм действия»",
+    "jtbd": "«Сценарий применения»",
+    "benefit": "«Польза для пациента»",
+}
+
+_TEXT_SKIPPED_CHECKERS: frozenset[str] = frozenset(
+    {"art18_1_erir", "art24_p5_mandatory_disclaimer"}
+)
+
+_DRUG_CLASS_LABELS_RU: dict[DrugClass, str] = {
+    DrugClass.RX: "Рецептурный (Rx)",
+    DrugClass.OTC: "Безрецептурный (OTC)",
+    DrugClass.BAD: "БАД",
+    DrugClass.UNKNOWN: "Не определена",
+}
+
 _BATCH_CONCURRENCY = 4
 _ALLOWED_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 
@@ -158,6 +189,8 @@ async def _recheck_one_variant(
     drug_class: DrugClass,
     user_feedback: list[str] | None,
     original_violations: list[Violation] | None = None,
+    skip_erir: bool = False,
+    skip_disclaimer: bool = False,
 ) -> tuple[Violation, ...]:
     """Recheck one rewrite variant via batch `recheck_agent` (or `ALL_CHECKERS` in strict mode).
 
@@ -172,6 +205,8 @@ async def _recheck_one_variant(
             drug_class=drug_class,
             original_violations=original_violations or [],
             user_feedback=user_feedback,
+            skip_erir=skip_erir,
+            skip_disclaimer=skip_disclaimer,
         )
         return tuple(residual)
 
@@ -277,7 +312,7 @@ async def run_compliance(
         _event(
             "classifier",
             "completed",
-            f"Категория определена: {drug_class.value}",
+            f"Категория определена: {_DRUG_CLASS_LABELS_RU.get(drug_class, drug_class.value)}",
             18,
             classifier_detail,
         ),
@@ -316,6 +351,10 @@ async def run_compliance(
             _bind_checker(checker),
         )
         for checker in ALL_CHECKERS
+        if not (
+            parsed.source_kind == "text"
+            and checker.__module__.rsplit(".", 1)[-1] in _TEXT_SKIPPED_CHECKERS
+        )
     ]
     if product_context is not None:
         async def _invoke_ohlp() -> list[Violation]:
@@ -357,12 +396,13 @@ async def run_compliance(
             completed_checkers += 1
             done = completed_checkers
             pct = 18 + round((done / total_checkers) * 32) if total_checkers else 50
+            checker_label = _CHECKER_LABELS_RU.get(slug, f"правило №{done}")
             await _emit(
                 on_progress,
                 _event(
                     "checkers",
                     "progress",
-                    f"Завершён чекер {slug} ({done}/{total_checkers})",
+                    f"Проверено: {checker_label} ({done}/{total_checkers})",
                     pct,
                     {
                         "checker": slug,
@@ -440,7 +480,7 @@ async def run_compliance(
 
     await _emit(
         on_progress,
-        _event("aggregator", "started", "Дедупликация и приоритизация нарушений", 50),
+        _event("aggregator", "started", "Сведение и сортировка замечаний", 50),
     )
     violations = aggregator_agent.aggregate(flat)
     await _emit(
@@ -525,17 +565,20 @@ async def run_compliance(
                     drug_class=drug_class,
                     user_feedback=user_feedback,
                     original_violations=violations,
+                    skip_erir=(parsed.source_kind == "text"),
+                    skip_disclaimer=(parsed.source_kind == "text"),
                 )
             finally:
                 done_vs += 1
                 done = done_vs
                 pct = 75 + round((done / total_vs) * 23) if total_vs else 98
+                frame_label = _FRAME_LABELS_RU.get(frame, f"№{idx + 1}")
                 await _emit(
                     on_progress,
                     _event(
                         "verify_and_score",
                         "progress",
-                        f"Перепроверка варианта {frame} ({done}/{total_vs})",
+                        f"Перепроверка варианта {frame_label} ({done}/{total_vs})",
                         pct,
                         {
                             "task": "recheck",
@@ -559,12 +602,13 @@ async def run_compliance(
                 done_vs += 1
                 done = done_vs
                 pct = 75 + round((done / total_vs) * 23) if total_vs else 98
+                frame_label = _FRAME_LABELS_RU.get(frame, f"№{idx + 1}")
                 await _emit(
                     on_progress,
                     _event(
                         "verify_and_score",
                         "progress",
-                        f"Оценка варианта {frame} ({done}/{total_vs})",
+                        f"Оценка варианта {frame_label} ({done}/{total_vs})",
                         pct,
                         {
                             "task": "score",
